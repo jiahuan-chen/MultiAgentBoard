@@ -93,6 +93,9 @@ python examples\cdp_worker.py --board http://127.0.0.1:8765 --agent-id cdp_arch 
 - **状态细分**：`process / cdp / page / phase / busy / ready` 通过 `POST /workers/{id}/state` 上报，
   `/workers` 暴露 `adapter_state`；派活看 `ready`，但**监督器不会把 busy 当掉线**（`for_dispatch=False`）；
 - 真实厂商页面只需换 `cdp_worker` 里的 `_inject/_status/_extract` 三处选择器（DOM adapter）；
+- 接新页面三步：`python examples\cdp_probe.py --port 9223` 看候选元素 → 写 `examples\adapters\<name>.json`
+  （composer / send / messages / busy_pattern，`messages` 必须只数助手消息）→
+  `--selftest "用一句话介绍你自己"` 干跑通过后再接白板（`--adapter examples\adapters\<name>.json`）；
 - 浏览器级 E2E：`python tests\cdp_e2e.py`（需本机 Chrome/Edge 与启动进程的权限；不在沙箱套件里跑）。
 
 边界：只覆盖能稳定连 Chromium/Electron 调试端口的客户端；非 Chromium 继续人工或别的适配器；

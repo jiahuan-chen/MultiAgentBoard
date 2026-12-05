@@ -67,6 +67,16 @@ class CDPWorker:
         self.page_ready = False
         self.busy = False
         self.phase = "init"
+        # DOM adapter：接新厂商页面只改这个 JSON，不改代码
+        self.adapter: dict[str, Any] = {
+            "composer": "#composer",
+            "send": "#send",
+            "messages": ".msg.assistant",
+            "busy_pattern": "停止|Stop|生成中|停止生成",
+            "busy_selector": "",
+        }
+        if args.adapter:
+            self.adapter.update(json.loads(Path(args.adapter).read_text(encoding="utf-8")))
 
     # ---------- 基础设施 ----------
     def log(self, msg: str, **kw: Any) -> None:
@@ -134,49 +144,72 @@ class CDPWorker:
             raise RuntimeError(f"端口 {self.cdp_port} 没有 page 目标")
         self.cdp = CDP(target["webSocketDebuggerUrl"], timeout=10)
         self.cdp.call("Runtime.enable")
-        self.page_ready = bool(self.cdp.evaluate(
-            "!!(document.querySelector('#composer') && document.querySelector('#send'))"
-        ))
+        comp = json.dumps(self.adapter["composer"])
+        self.page_ready = bool(self.cdp.evaluate(f"!!document.querySelector({comp})"))
         if not self.page_ready:
-            raise RuntimeError("页面里找不到 #composer / #send（DOM 契约不匹配）")
+            raise RuntimeError(f"页面里找不到输入框 {self.adapter['composer']}（DOM adapter 不匹配）")
         self.log("cdp connected", page=target.get("url", "")[:80])
 
     def _inject(self, prompt: str) -> int:
-        expr = (
+        comp = json.dumps(self.adapter["composer"])
+        msgs = json.dumps(self.adapter["messages"])
+        text = json.dumps(prompt)
+        set_expr = (
             "(() => {"
-            "  const c = document.querySelector('#composer');"
-            "  const s = document.querySelector('#send');"
-            "  if (!c || !s) return -1;"
-            "  const before = document.querySelectorAll('.msg.assistant').length;"
-            f"  c.focus(); c.value = {json.dumps(prompt)};"
+            f"  const c = document.querySelector({comp});"
+            "  if (!c) return -1;"
+            f"  const before = document.querySelectorAll({msgs}).length;"
+            f"  const text = {text};"
+            "  c.focus();"
+            "  const tag = c.tagName.toLowerCase();"
+            "  if (tag === 'textarea' || tag === 'input') {"
+            "    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            "    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;"
+            "    setter.call(c, text);"
+            "  } else { c.innerText = text; }"
             "  c.dispatchEvent(new Event('input', {bubbles: true}));"
-            "  s.click();"
+            "  c.dispatchEvent(new Event('change', {bubbles: true}));"
             "  return before;"
             "})()"
         )
-        return int(self.cdp.evaluate(expr) or 0)
+        baseline = int(self.cdp.evaluate(set_expr) or 0)
+        send = self.adapter.get("send") or ""
+        if send:
+            self.cdp.evaluate(
+                "(() => { const s = document.querySelector(%s); if (s) { s.click(); return true; } return false; })()"
+                % json.dumps(send)
+            )
+        else:
+            # 没有独立发送按钮：用 CDP 发一个受信任的 Enter
+            self.cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+            self.cdp.call("Input.dispatchKeyEvent", {"type": "char", "key": "Enter", "text": "\r"})
+            self.cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        return baseline
 
     def _status(self) -> dict[str, Any]:
+        send = json.dumps(self.adapter.get("send") or "")
+        msgs = json.dumps(self.adapter["messages"])
+        pat = json.dumps(self.adapter.get("busy_pattern") or "停止|Stop")
+        busy_sel = json.dumps(self.adapter.get("busy_selector") or "")
         val = self.cdp.evaluate(
             "(() => {"
-            "  const s = document.querySelector('#send');"
-            "  const c = document.querySelector('#composer');"
-            "  const label = s ? (s.textContent || '').trim() : '';"
-            "  const disabled = s ? !!s.disabled : true;"
-            "  const stopLike = /停止|Stop|生成中/.test(label);"
-            "  return {"
-            "    count: document.querySelectorAll('.msg.assistant').length,"
-            "    busy: stopLike || disabled,"
-            "    label: label"
-            "  };"
+            f"  const sendSel = {send};"
+            "  const s = sendSel ? document.querySelector(sendSel) : null;"
+            "  const label = s ? ((s.textContent || '').trim()) : '';"
+            "  const disabled = s ? !!s.disabled : false;"
+            f"  const bSel = {busy_sel};"
+            "  const bEl = bSel ? document.querySelector(bSel) : null;"
+            f"  const busy = !!bEl || disabled || new RegExp({pat}).test(label);"
+            f"  return {{count: document.querySelectorAll({msgs}).length, busy, label}};"
             "})()"
         )
         return val or {"count": 0, "busy": True, "label": ""}
 
     def _extract(self) -> str:
+        msgs = json.dumps(self.adapter["messages"])
         return str(self.cdp.evaluate(
-            "(() => { const a = document.querySelectorAll('.msg.assistant');"
-            "  return a.length ? (a[a.length - 1].innerText || '') : ''; })()"
+            "(() => { const a = document.querySelectorAll(%s);"
+            "  return a.length ? (a[a.length - 1].innerText || '') : ''; })()" % msgs
         ) or "")
 
     def wait_done(self, baseline: int) -> str:
@@ -332,6 +365,8 @@ def main() -> int:
     parser.add_argument("--cdp-port", type=int, required=True)
     parser.add_argument("--role", default="CDP Worker")
     parser.add_argument("--capabilities", default="answer,review,objection")
+    parser.add_argument("--adapter", default="", help="DOM adapter JSON：composer/send/messages/busy_pattern/busy_selector")
+    parser.add_argument("--selftest", default="", help="只注入一条 prompt 并打印提取结果，不接 board")
     parser.add_argument("--wait-sec", type=float, default=30.0)
     parser.add_argument("--poll-sec", type=float, default=0.8)
     parser.add_argument("--settle-sec", type=float, default=1.5, help="取文本前额外确认稳定的时长")
@@ -340,6 +375,15 @@ def main() -> int:
     args = parser.parse_args()
 
     worker = CDPWorker(args)
+
+    if args.selftest:
+        worker.connect()
+        baseline = worker._inject(args.selftest)
+        print("baseline assistant count:", baseline)
+        text = worker.wait_done(baseline)
+        print("=== extracted ===")
+        print(text)
+        return 0
 
     def _stop(signum, frame):  # noqa: ANN001
         _STOP.set()
