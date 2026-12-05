@@ -1,4 +1,4 @@
-﻿"""
+"""
 Task-Queue + Active-Worker Local Whiteboard Controller (FastAPI).
 Listens strictly on 127.0.0.1.
 
@@ -50,6 +50,7 @@ import random
 import re
 import string
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -61,7 +62,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import uvicorn
@@ -1533,6 +1534,198 @@ def worker_state(agent_id: str, req: WorkerStateRequest) -> dict[str, Any]:
         return {"ok": True, "agent_id": agent_id, "ready": _worker_available(w, time.time())}
 
 
+# ---------- v0.8.1 CDP 接入面板：把“接一个网页客户端”也变成按钮 ----------
+_CDP_BROWSERS: dict[int, subprocess.Popen] = {}
+_CDP_WORKERS: dict[str, subprocess.Popen] = {}
+_CDP_LOCK = threading.Lock()
+CDP_BASE = Path(__file__).parent
+
+
+def _is_loopback_request(request: Request) -> bool:
+    host = getattr(request.client, "host", "") if request.client else ""
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def _cdp_alive(port: int, timeout: float = 1.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def _find_browser_exe() -> str | None:
+    cands = [
+        os.getenv("CDP_BROWSER", ""),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for c in cands:
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+class CdpPortRequest(BaseModel):
+    port: int = Field(..., ge=1, le=65535)
+
+
+class CdpBrowserRequest(CdpPortRequest):
+    url: str = "https://www.doubao.com/chat/"
+    profile: str = ""
+
+
+class CdpSelftestRequest(CdpPortRequest):
+    agent_id: str = "cdp_probe"
+    adapter: str = ""
+    prompt: str = "用一句话介绍你自己"
+    timeout_sec: float = 120.0
+
+
+class CdpWorkerStartRequest(CdpPortRequest):
+    agent_id: str = Field(..., min_length=1)
+    adapter: str = ""
+    role: str = "CDP Worker"
+    capabilities: str = "answer,review,objection"
+
+
+class CdpWorkerStopRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1)
+
+
+@app.post("/cdp/browser/start")
+def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any]:
+    """一个按钮启动带调试端口的浏览器/客户端；已开则直接返回 already。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    if _cdp_alive(req.port):
+        return {"ok": True, "already": True, "port": req.port}
+    exe = _find_browser_exe()
+    if not exe:
+        raise HTTPException(status_code=500, detail="找不到 Edge/Chrome；可用 CDP_BROWSER 指定")
+    profile = Path(req.profile) if req.profile else (CDP_BASE / ".cdp-profiles" / f"p{req.port}")
+    profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen([
+        exe,
+        f"--remote-debugging-port={req.port}",
+        "--remote-debugging-address=127.0.0.1",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        req.url,
+    ], cwd=str(CDP_BASE))
+    with _CDP_LOCK:
+        _CDP_BROWSERS[req.port] = proc
+    okay = False
+    for _ in range(40):
+        if _cdp_alive(req.port):
+            okay = True
+            break
+        time.sleep(0.25)
+    return {"ok": okay, "pid": proc.pid, "port": req.port, "profile": str(profile), "url": req.url,
+            "output": f"浏览器已启动（pid {proc.pid}，端口 {req.port}）。请在弹出的窗口里登录豆包。"}
+
+
+@app.post("/cdp/browser/stop")
+def cdp_browser_stop(req: CdpPortRequest, request: Request) -> dict[str, Any]:
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    with _CDP_LOCK:
+        proc = _CDP_BROWSERS.pop(req.port, None)
+    if proc is None:
+        raise HTTPException(status_code=404, detail="这个端口不是本面板启动的")
+    try:
+        proc.terminate()
+        proc.wait(timeout=8)
+    except Exception:
+        pass
+    return {"ok": True, "output": f"端口 {req.port} 的浏览器已停止"}
+
+
+@app.post("/cdp/probe")
+def cdp_probe(req: CdpPortRequest, request: Request) -> dict[str, Any]:
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    script = CDP_BASE / "examples" / "cdp_probe.py"
+    proc = subprocess.run([sys.executable, str(script), "--port", str(req.port)],
+                          cwd=str(CDP_BASE), capture_output=True, text=True, encoding="utf-8", timeout=60)
+    return {"ok": proc.returncode == 0,
+            "output": (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")}
+
+
+@app.post("/cdp/selftest")
+def cdp_selftest(req: CdpSelftestRequest, request: Request) -> dict[str, Any]:
+    """干跑：只注入一条 prompt 并提取结果，不接白板。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    script = CDP_BASE / "examples" / "cdp_worker.py"
+    args = [sys.executable, str(script), "--cdp-port", str(req.port),
+            "--agent-id", req.agent_id, "--selftest", req.prompt]
+    if req.adapter:
+        args += ["--adapter", req.adapter]
+    try:
+        proc = subprocess.run(args, cwd=str(CDP_BASE), capture_output=True, text=True,
+                              encoding="utf-8", timeout=req.timeout_sec)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": f"干跑超时（{req.timeout_sec:.0f}s）：页面可能一直判 busy"}
+    return {"ok": proc.returncode == 0,
+            "output": (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")}
+
+
+@app.post("/cdp/workers/start")
+def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, Any]:
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    if not _cdp_alive(req.port):
+        raise HTTPException(status_code=409, detail=f"端口 {req.port} 没有 CDP（先点①启动浏览器）")
+    with _CDP_LOCK:
+        old = _CDP_WORKERS.pop(req.agent_id, None)
+    if old is not None:
+        try:
+            old.terminate()
+        except Exception:
+            pass
+    board_url = f"http://127.0.0.1:{os.getenv('BOARD_PORT', '8765')}"
+    script = CDP_BASE / "examples" / "cdp_worker.py"
+    args = [sys.executable, str(script), "--board", board_url, "--agent-id", req.agent_id,
+            "--cdp-port", str(req.port), "--role", req.role, "--capabilities", req.capabilities]
+    if req.adapter:
+        args += ["--adapter", req.adapter]
+    proc = subprocess.Popen(args, cwd=str(CDP_BASE))
+    with _CDP_LOCK:
+        _CDP_WORKERS[req.agent_id] = proc
+    return {"ok": True, "pid": proc.pid,
+            "output": f"CDP Worker「{req.agent_id}」已启动（pid {proc.pid}），端口 {req.port}；看下方 Agent 池是否在线。"}
+
+
+@app.post("/cdp/workers/stop")
+def cdp_worker_stop(req: CdpWorkerStopRequest, request: Request) -> dict[str, Any]:
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    with _CDP_LOCK:
+        proc = _CDP_WORKERS.pop(req.agent_id, None)
+    if proc is None:
+        raise HTTPException(status_code=404, detail="这个 Agent 不是本面板启动的")
+    try:
+        proc.terminate()
+        proc.wait(timeout=8)
+    except Exception:
+        pass
+    return {"ok": True, "output": f"CDP Worker「{req.agent_id}」已停止"}
+
+
+@app.get("/cdp/workers")
+def cdp_workers() -> dict[str, Any]:
+    with _CDP_LOCK:
+        workers = [{"agent_id": k, "pid": p.pid, "alive": p.poll() is None}
+                   for k, p in _CDP_WORKERS.items()]
+        browsers = [{"port": k, "pid": p.pid, "alive": p.poll() is None}
+                    for k, p in _CDP_BROWSERS.items()]
+    return {"workers": workers, "browsers": browsers}
+
+
 @app.get("/workers")
 def list_workers() -> dict[str, Any]:
     now = time.time()
@@ -2316,6 +2509,32 @@ def submit_page() -> str:
   <label>合并 Agent ID（留空则自动匹配在线 merge 能力 Worker；2答题+1合并=3个Worker）</label>
   <input id="merger_id" value="" placeholder="留空自动匹配具备 merge 能力的在线 Worker" />
   <button id="submitBtn" onclick="submitRun()">发起讨论</button>
+
+  <h2>CDP 接入（网页/套壳客户端）</h2>
+  <div class="row">
+    <div>
+      <label>Agent ID</label>
+      <input id="cdp_agent" value="doubao" />
+    </div>
+    <div>
+      <label>调试端口</label>
+      <input id="cdp_port" type="number" value="9223" />
+    </div>
+    <div>
+      <label>adapter 路径（可留空）</label>
+      <input id="cdp_adapter" placeholder="examples/adapters/doubao.json" />
+    </div>
+  </div>
+  <div class="row" style="flex-wrap:wrap;">
+    <button onclick="cdpCall('browser-start')">① 启动浏览器（带调试端口）</button>
+    <button onclick="cdpCall('probe')">② 探测页面</button>
+    <button onclick="cdpCall('selftest')">③ 干跑一个问题</button>
+    <button onclick="cdpCall('worker-start')">④ 接进白板</button>
+    <button onclick="cdpCall('worker-stop')">停止这个 Worker</button>
+    <button onclick="cdpCall('browser-stop')">关闭浏览器</button>
+  </div>
+  <p style="color:#666;font-size:12px;">浏览器起来后先在窗口里登录豆包（只需一次，profile 会记住）；②确认能找到输入框/发送按钮/消息容器；③能拿到回答后再点④。</p>
+  <pre id="cdp_out" style="background:#0f172a;color:#d1fae5;padding:10px;border-radius:8px;max-height:320px;overflow:auto;font-size:12px;">点上面的按钮，结果显示在这里。</pre>
   <script>
     async function loadWorkers() {
       const res = await fetch('/workers');
@@ -2357,6 +2576,33 @@ def submit_page() -> str:
     }
     loadNotifications();
     setInterval(loadNotifications, 2000);
+
+    async function cdpCall(action) {
+      const port = parseInt(document.getElementById('cdp_port').value, 10);
+      const agent = document.getElementById('cdp_agent').value.trim();
+      const adapter = document.getElementById('cdp_adapter').value.trim();
+      const map = {
+        'browser-start': '/cdp/browser/start',
+        'probe': '/cdp/probe',
+        'selftest': '/cdp/selftest',
+        'worker-start': '/cdp/workers/start',
+        'worker-stop': '/cdp/workers/stop',
+        'browser-stop': '/cdp/browser/stop'
+      };
+      const out = document.getElementById('cdp_out');
+      out.textContent = '执行中…';
+      try {
+        const res = await fetch(map[action], {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({port, agent_id: agent, adapter, prompt: '用一句话介绍你自己'})
+        });
+        const d = await res.json();
+        out.textContent = d.output || JSON.stringify(d, null, 2);
+      } catch (e) {
+        out.textContent = '失败：' + e;
+      }
+    }
 
     async function submitRun() {
       const btn = document.getElementById('submitBtn');

@@ -96,6 +96,8 @@ python examples\cdp_worker.py --board http://127.0.0.1:8765 --agent-id cdp_arch 
 - 接新页面三步：`python examples\cdp_probe.py --port 9223` 看候选元素 → 写 `examples\adapters\<name>.json`
   （composer / send / messages / busy_pattern，`messages` 必须只数助手消息）→
   `--selftest "用一句话介绍你自己"` 干跑通过后再接白板（`--adapter examples\adapters\<name>.json`）；
+- **也有按钮**：首页「CDP 接入」卡片提供 ①启动浏览器（带调试端口）②探测页面 ③干跑一个问题
+  ④接进白板 ⑤停止 Worker / 关闭浏览器；对应接口 `/cdp/*`，只接受 loopback 调用；
 - 浏览器级 E2E：`python tests\cdp_e2e.py`（需本机 Chrome/Edge 与启动进程的权限；不在沙箱套件里跑）。
 
 边界：只覆盖能稳定连 Chromium/Electron 调试端口的客户端；非 Chromium 继续人工或别的适配器；
