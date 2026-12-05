@@ -940,10 +940,15 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
             _ev(run, "stage", frm="merging", to="objecting")
 
     elif run.stage == "objecting":
-        archive_path = _write_markdown_archive(run)
-        run.output_path = str(archive_path)
+        # v0.4.1 归档失败不能把 run 卡在 objecting 2/2：记录错误并收尾，UI 能看见原因
+        try:
+            archive_path = _write_markdown_archive(run)
+            run.output_path = str(archive_path)
+            _ev(run, "archived", path=str(archive_path))
+        except Exception as exc:
+            run.error = f"archive_failed: {exc}"
+            _ev(run, "archive_failed", error=str(exc))
         run.stage = "completed"
-        _ev(run, "archived", path=str(archive_path))
 
 
 def _current_blocker(run: BoardRun, now: float) -> dict[str, Any] | None:
