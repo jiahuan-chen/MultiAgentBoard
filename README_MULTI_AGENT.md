@@ -55,8 +55,10 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
   `cmd_id` 在 `COMMAND_CACHE_TTL_SEC`（默认 600s）内幂等回放；400/404/409 也写审计
 - `GET /workers/{agent_id}/commands`：指令审计；`GET /workers/{agent_id}/bridge`：bridge 健康探测
 
-## worker 控制面（P2）
+- `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报
+- `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
+## worker 控制面（P2）
 ```
 board  --POST /workers/{id}/command-->  bridge(127.0.0.1:8901)  --state 文件-->  agent_worker(--bridge-state)
 ```
@@ -74,6 +76,27 @@ python agent_worker.py --server http://127.0.0.1:8765 --bridge-state .\state\wb.
 ```
 
 安全边界：只接受 loopback；共享 token；指令白名单；回执签名；审计只追加。对话型 agent 没有 bridge_url，**不可控**，UI 只显示「仅 pull」。
+
+## CDP Worker 适配器（v0.8.0）
+
+把「launcher 起的网页/套壳客户端」接成 Worker：不要求 Agent 实现任何协议，宿主握着页面，控制器照常派活。
+
+```powershell
+# 前提：该页面已由 launcher 起来，并带 --remote-debugging-port=9301（独立 user-data-dir）
+python examples\cdp_worker.py --board http://127.0.0.1:8765 --agent-id cdp_arch `
+  --cdp-port 9301 --role "CDP 架构师" --capabilities answer,review,objection
+```
+
+- 循环：`claim → ack → 页面注入 prompt → 等生成完成 → 提取回答 → submit`；执行期续租，失败 `release`；
+- **完成判定**：先数助手消息条数（O(1)），比注入前 +1 才说明有新回复；再看按钮 busy（“停止生成”/发送 disabled）；
+  `count+1 且 idle` 才取文本，取完等一拍确认哈希稳定；注入后 8s 无新消息判未发出；整体超时进 `blocked`；
+- **状态细分**：`process / cdp / page / phase / busy / ready` 通过 `POST /workers/{id}/state` 上报，
+  `/workers` 暴露 `adapter_state`；派活看 `ready`，但**监督器不会把 busy 当掉线**（`for_dispatch=False`）；
+- 真实厂商页面只需换 `cdp_worker` 里的 `_inject/_status/_extract` 三处选择器（DOM adapter）；
+- 浏览器级 E2E：`python tests\cdp_e2e.py`（需本机 Chrome/Edge 与启动进程的权限；不在沙箱套件里跑）。
+
+边界：只覆盖能稳定连 Chromium/Electron 调试端口的客户端；非 Chromium 继续人工或别的适配器；
+调试端口只绑 127.0.0.1；DOM 改版即断，需降级人工。
 
 ## 会话驻留 Worker（v0.7.0）
 
@@ -100,9 +123,6 @@ python examples\resident_worker.py --agent-id dsh_res --role "DSH 驻留" `
 - `--session-dir/session.jsonl` 记录每轮任务与输出，prompt 自动带最近 6 轮摘要，执行器可延续同一会话；
 - `--run-id` 可只服务某一场 run；执行失败/输出非法自动 `release` 回池；
 - 执行器输出 JSON 契约：answering `{"content"}` / reviewing `{"scores",...}` / merging `{"final_answer",...}` / objecting `{"agree",...}`。
-
-- `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报
-- `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
 ## 任务状态机（v0.4）
 

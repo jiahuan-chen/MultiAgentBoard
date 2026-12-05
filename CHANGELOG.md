@@ -2,6 +2,53 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-06 凌晨 — v0.8.0 CDP Worker 适配器（执行层接进原控制器）
+
+**定调**：不弃用原控制器，也不让某个主席 Agent 接管全局；把「宿主拥有的 GUI 页面」做成一种新的
+Worker 适配器，接到原控制器下面——**主席管语义决策，程序管流程纪律，CDP 只管执行**。
+
+### 新增
+
+- `examples/cdp_client.py`：纯标准库的极简 CDP 客户端（RFC6455 WebSocket 握手/分片/ping-pong +
+  `Runtime.evaluate` + `/json/list` 发现）。不依赖第三方包，只连本机 127.0.0.1。
+- `examples/cdp_worker.py`：CDP Worker 适配器。循环 `claim → ack → 注入 prompt → 等生成完成 →
+  提取回答 → submit`；执行期续租；失败/超时 `release` 回池。
+- `tests/fake_chat.html`：假页面（消息区 / textarea / 发送↔停止按钮 / 模拟流式），用于无厂商依赖的联调。
+- `tests/cdp_e2e.py`：端到端集成脚本（起测试板 + 两个 headless Chrome + 两个 cdp_worker，
+  断言两个 CDP Agent 全程无人值守跑完四阶段）。
+
+### 完成判定（按用户定调实现）
+
+1. 先数助手消息条数（O(1)）：比注入前 +1 才说明有新回复；
+2. 再看按钮 busy 语义（“停止生成” / 发送 disabled）；
+3. `count+1` 且 idle → 取文本；取完再等一拍确认哈希稳定（防尾字/后处理）；
+4. 注入后 8s 无新消息且 idle → 视为未发出，`release` 回池；整体超时 → `blocked`。
+
+### 状态细分（不再让心跳冒充可工作）
+
+- 适配器通过 `POST /workers/{id}/state` 上报 `process / cdp / page / phase / busy / ready`；
+- board 的 `/workers` 暴露 `adapter_state`，派活时 `ready=False` 视为不可用；
+- **监督器不受 busy 影响**：`_worker_available(..., for_dispatch=False)` 让执行期的 worker
+  不被误判成掉线回收——这是联调时抓到的真 bug（第一版把 busy 当 offline，任务被反复 release）。
+
+### 验证
+
+- `V080_ADAPTER_STATE_GATE`：ready=false 不参与集结，busy 不等于 offline（全套 `ALL TESTS PASSED`）；
+- 手工里程碑（两个 CDP Agent、零人工干预）：
+
+```
+02:10:32 answering (cdp1,cdp2) → reviewing → merging (补轮) → reviewing → merging → objecting → completed
+FINAL: completed | output: 20261206_021032-3844ac6e.md
+scores: A/B/C/D 8.3333 | supplement: True | objections: cdp1 True, cdp2 True
+```
+
+### 边界
+
+- 只覆盖能稳定连接 Chromium/Electron 调试端口的那部分客户端；非 Chromium 继续人工或其他适配器；
+- 每家页面要一个 DOM adapter（选择器/按钮语义），DOM 改版即断，需降级到人工；
+- 调试端口只绑 127.0.0.1；per-agent 独立 `--user-data-dir`；launcher 负责启动与看门狗保活。
+
+
 ## 2026-12-05 深夜 — v0.7.0 会话驻留 Worker（宿主维持长轮询）
 
 **定调**：不再继续优化「唤醒」；**长轮询必须由宿主程序维持**，不能指望 Agent 回答完一次后自己持续运行。

@@ -141,6 +141,8 @@ class WorkerInfo:
     bridge_ready: bool | None = None
     bridge_checked_at: float | None = None
     bridge_version: str | None = None
+    # v0.8.0 CDP 等执行适配器上报的细粒度状态（process/cdp/page/phase/ready）
+    adapter_state: dict[str, Any] | None = None
 
 
 @dataclass
@@ -267,6 +269,11 @@ class WorkerCommandRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class WorkerStateRequest(BaseModel):
+    """v0.8.0：执行适配器上报细粒度状态（process/cdp/page/phase/ready）。"""
+    state: dict[str, Any] = Field(default_factory=dict)
+
+
 class SubmitTaskRequest(BaseModel):
     agent_id: str = Field(..., min_length=1)
     task_id: str = Field(..., min_length=1)
@@ -327,7 +334,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.7.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.8.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -409,14 +416,21 @@ def _find_task(task_id: str) -> tuple[BoardRun | None, TaskItem | None]:
     return None, None
 
 
-def _worker_available(w: WorkerInfo | None, now: float | None = None) -> bool:
-    """心跳只证明连接在；还要在线、未被隔离、bridge 未声明 paused/offline，才允许派活。"""
+def _worker_available(w: WorkerInfo | None, now: float | None = None, for_dispatch: bool = True) -> bool:
+    """心跳只证明连接在。
+
+    - for_dispatch=True：还要在线、未被隔离、bridge 未声明 paused/offline、适配器未声明 ready=False；
+    - for_dispatch=False：只看“活着”，用于监督器判断已有任务是否该回收。
+      CDP 适配器在执行期会上报 ready=False（busy），这不等于它掉线，不能把正在跑的任务判成 stall。
+    """
     ts = now if now is not None else time.time()
     if w is None or w.status != "online":
         return False
     if w.quarantined_until is not None and ts < w.quarantined_until:
         return False
     if w.bridge_ready is False:
+        return False
+    if for_dispatch and w.adapter_state is not None and w.adapter_state.get("ready") is False:
         return False
     return True
 
@@ -625,7 +639,7 @@ def _apply_blocked_policy(run: BoardRun, task: TaskItem, agent: str | None, now:
     if required:
         _pause_run(run, f"必到成员 {agent} 卡在 {task.stage}（已重试 {retries} 次，{task.blocked_reason}）", now)
         return
-    remaining = [a for a in run.participants if a != agent and _worker_available(_WORKERS.get(a), now)]
+    remaining = [a for a in run.participants if a != agent and _worker_available(_WORKERS.get(a), now, for_dispatch=False)]
     _drop_agent(run, agent, now)
     if len(remaining) >= run.min_participants:
         _ev(run, "degraded_continue", agent=agent, remaining=remaining, min=run.min_participants)
@@ -700,7 +714,7 @@ def _supervise(now: float) -> None:
             if task.status not in ("awaiting_ack", "running"):
                 continue
             w = _WORKERS.get(task.assigned_to or "")
-            unavailable = not _worker_available(w, now)
+            unavailable = not _worker_available(w, now, for_dispatch=False)
             if task.status == "awaiting_ack":
                 if unavailable or (task.ack_deadline is not None and now >= task.ack_deadline):
                     _handle_stall(run, task, now, "offline" if unavailable else "ack_timeout")
@@ -892,7 +906,7 @@ def _sweep_expired(now: float | None = None) -> None:
             if task.status == "pending" and task.preferred_agent_id and not task.orphaned:
                 pref = _WORKERS.get(task.preferred_agent_id)
                 stale_unclaimed = (ts - task.pending_since) > ORPHAN_AFTER_SEC
-                if pref is None or not _worker_available(pref, ts) or stale_unclaimed:
+                if pref is None or not _worker_available(pref, ts, for_dispatch=False) or stale_unclaimed:
                     task.orphaned = True
                     _ev(run, "orphaned", task=task.task_id, preferred=task.preferred_agent_id)
                     # 「需人工接管」型 Agent 的任务长时间没人领 → 立刻通知人，而不是干等
@@ -1507,6 +1521,18 @@ def worker_bridge_health(agent_id: str) -> dict[str, Any]:
         return {"ok": False, "agent_id": agent_id, "bridge_url": url, "error": str(exc)[:300]}
 
 
+@app.post("/workers/{agent_id}/state")
+def worker_state(agent_id: str, req: WorkerStateRequest) -> dict[str, Any]:
+    """v0.8.0：执行适配器上报细粒度状态；ready=False 会被 _worker_available 采纳，不再只靠心跳。"""
+    with _LOCK:
+        w = _WORKERS.get(agent_id)
+        if not w:
+            raise HTTPException(status_code=404, detail="Worker not registered")
+        w.adapter_state = dict(req.state)
+        _gev("worker_state", agent=agent_id, phase=req.state.get("phase"), ready=req.state.get("ready"))
+        return {"ok": True, "agent_id": agent_id, "ready": _worker_available(w, time.time())}
+
+
 @app.get("/workers")
 def list_workers() -> dict[str, Any]:
     now = time.time()
@@ -1530,6 +1556,7 @@ def list_workers() -> dict[str, Any]:
                 "bridge_checked_at": w.bridge_checked_at,
                 "bridge_version": w.bridge_version,
                 "last_receipt": w.last_receipt,
+                "adapter_state": w.adapter_state,
                 "unattended": w.execution_mode == "resident_bridge",
                 "seconds_since_heartbeat": round(now - w.last_heartbeat, 2),
             }
@@ -1938,7 +1965,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.7.0",
+            "version": "0.8.0",
             "build": BUILD_HASH,
             "host": HOST,
             "port": PORT,

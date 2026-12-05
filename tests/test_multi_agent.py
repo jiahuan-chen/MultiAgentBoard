@@ -621,6 +621,30 @@ def main() -> None:
         assert (tmp_root / "res1_session" / "session.jsonl").exists()
         print("V070_RESIDENT_FULL_RUN: YES ->", str(st["output_path"]).split("\\")[-1])
 
+        # 5.12 v0.8.0：执行适配器状态（process/cdp/page/phase/ready）参与派活门控
+        register("adw", ["answer", "review", "objection"])
+        _, st0 = req_json("POST", "/workers/adw/state", {
+            "state": {"process": True, "cdp": True, "page": True, "phase": "generating", "busy": True, "ready": False},
+        })
+        assert st0["ok"] and st0["ready"] is False, st0
+        _, wl = req_json("GET", "/workers")
+        adw = next(x for x in wl["workers"] if x["agent_id"] == "adw")
+        assert adw["status"] == "online" and adw["ready"] is False, adw
+        register("gate1", ["answer", "review", "objection"])
+        register("gatem", ["merge"])
+        _, grun2 = req_json("POST", "/runs", {
+            "question": "adapter gate test", "required_agents": ["adw", "gate1"],
+            "min_participants": 2, "merger_id": "gatem", "quorum_timeout_sec": 1.2, "task_lease_sec": 30,
+        })
+        time.sleep(1.6)
+        _, gst = req_json("GET", f"/runs/{grun2['run_id']}")
+        assert gst["stage"] == "failed" and "adw" in gst["absent_agents"], gst
+        _, st1 = req_json("POST", "/workers/adw/state", {
+            "state": {"process": True, "cdp": True, "page": True, "phase": "idle", "busy": False, "ready": True},
+        })
+        assert st1["ready"] is True, st1
+        print("V080_ADAPTER_STATE_GATE: YES (ready=false 不参与集结，busy 不等于 offline)")
+
         # 5.9b SSE 推送（run 快照 + 通知流）
         _, srun2 = req_json("POST", "/runs", {
             "question": "v050 sse test",

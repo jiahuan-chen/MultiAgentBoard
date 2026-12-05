@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Fake Chat（CDP 适配器测试页）</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 20px auto; }
+  #messages { border: 1px solid #ddd; border-radius: 8px; height: 420px; overflow: auto; padding: 10px; background: #fafafa; }
+  .msg { margin: 8px 0; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; }
+  .msg.user { background: #dbeafe; margin-left: 20%; }
+  .msg.assistant { background: #fff; border: 1px solid #eee; margin-right: 10%; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  #composer { flex: 1; height: 60px; }
+  #send { width: 96px; }
+</style>
+</head>
+<body>
+<h3>Fake Chat（模拟一个厂商的网页对话）</h3>
+<div id="messages"></div>
+<div class="row">
+  <textarea id="composer" placeholder="输入消息"></textarea>
+  <button id="send">发送</button>
+</div>
+<script>
+  const messages = document.getElementById('messages');
+  const composer = document.getElementById('composer');
+  const send = document.getElementById('send');
+  let streaming = false;
+  let answerSeq = 0;
+
+  function addMsg(role, text) {
+    const el = document.createElement('div');
+    el.className = 'msg ' + role;
+    el.textContent = text || '';
+    messages.appendChild(el);
+    return el;
+  }
+
+  function responseFor(prompt) {
+    if (prompt.indexOf('阶段：reviewing') >= 0) {
+      return JSON.stringify({
+        scores: { "正确性": 8.5, "完整性": 8.0, "可执行性": 8.5 },
+        weaknesses: ["fake page: 自动评审占位"],
+        suggestions: ["fake page: 建议人工复核"]
+      });
+    }
+    if (prompt.indexOf('阶段：merging') >= 0) {
+      return JSON.stringify({
+        final_answer: "Fake Chat 合并稿：这是由假页面生成的终稿，用于验证 CDP 适配器全链路。",
+        unresolved: [],
+        confidence: 0.8
+      });
+    }
+    if (prompt.indexOf('阶段：objecting') >= 0) {
+      return JSON.stringify({ agree: true, objections: [], suggestions: [] });
+    }
+    return JSON.stringify({
+      content: "Fake Chat 的独立答案（第 " + (++answerSeq) + " 次）：这是由假页面模拟流式生成的一段足够长的回答，用于验证消息计数与按钮状态判定。"
+    });
+  }
+
+  send.addEventListener('click', () => {
+    if (streaming) return;
+    const prompt = composer.value.trim();
+    if (!prompt) return;
+    addMsg('user', prompt);
+    composer.value = '';
+    const bubble = addMsg('assistant', '');
+    const full = responseFor(prompt);
+    streaming = true;
+    send.textContent = '停止';
+    let i = 0;
+    const timer = setInterval(() => {
+      i += 6;
+      bubble.textContent = full.slice(0, i);
+      if (i >= full.length) {
+        clearInterval(timer);
+        bubble.textContent = full;
+        streaming = false;
+        send.textContent = '发送';
+      }
+    }, 90);
+  });
+
+  // 供调试：当前助手消息数 / 是否在生成
+  window.__fakeStatus = () => ({
+    assistants: document.querySelectorAll('.msg.assistant').length,
+    busy: send.textContent.trim() === '停止'
+  });
+</script>
+</body>
+</html>

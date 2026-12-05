@@ -138,6 +138,25 @@
 
 **边界**：对话型 agent 仍只在被调用时产出；真实 LLM 执行器需接 CLI/API 入口（本机 PATH 无 `dsh` 命令）。
 
+## v0.8.0（2026-12-06 凌晨，DSH）：CDP Worker 适配器
+
+**定调**：不弃用控制器；CDP 是执行层适配器——主席管语义决策，程序管流程纪律，CDP 只管执行。
+
+- `examples/cdp_client.py`：标准库 WS + CDP（握手/分片/evaluate//json/list），只连 loopback；
+- `examples/cdp_worker.py`：claim→ack→注入→等完成→提取→submit；执行期续租；失败 release；
+- 完成判定按用户定调：先数助手消息（O(1)）→ 再看按钮 busy → `count+1 且 idle` 才取；
+  取后等一拍确认哈希稳定；8s 无新消息判未发出；整体超时 blocked；
+- 状态细分 `process/cdp/page/phase/busy/ready`，`POST /workers/{id}/state` 上报，`/workers` 暴露，
+  派活看 `ready`；**监督器用 for_dispatch=False，busy 不再被误判成 offline**（联调抓到的真 bug）；
+- 测试：`V080_ADAPTER_STATE_GATE`；`tests/cdp_e2e.py` + `tests/fake_chat.html` 做浏览器级 E2E。
+
+里程碑：两个 CDP Agent、零人工干预，走完 answering→reviewing→merging（含补轮）→objecting→completed 并归档
+（`20261206_021032-3844ac6e.md`）。
+
+**边界**：只覆盖能连 Chromium/Electron 调试端口的客户端；每家要 DOM adapter；调试端口只绑 loopback；
+launcher 负责启动与看门狗；非 Chromium 继续人工或别的适配器。
+
+
 
 
 
