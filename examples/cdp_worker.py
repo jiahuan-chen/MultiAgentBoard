@@ -150,48 +150,63 @@ class CDPWorker:
             raise RuntimeError(f"页面里找不到输入框 {self.adapter['composer']}（DOM adapter 不匹配）")
         self.log("cdp connected", page=target.get("url", "")[:80])
 
+    def _press_enter(self) -> None:
+        self.cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        self.cdp.call("Input.dispatchKeyEvent", {"type": "char", "key": "Enter", "text": "\r"})
+        self.cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+
     def _inject(self, prompt: str) -> int:
         comp = json.dumps(self.adapter["composer"])
         msgs = json.dumps(self.adapter["messages"])
         text = json.dumps(prompt)
-        set_expr = (
+        baseline = int(self.cdp.evaluate(
             "(() => {"
             f"  const c = document.querySelector({comp});"
             "  if (!c) return -1;"
             f"  const before = document.querySelectorAll({msgs}).length;"
-            f"  const text = {text};"
             "  c.focus();"
-            "  const tag = c.tagName.toLowerCase();"
-            "  if (tag === 'textarea' || tag === 'input') {"
-            "    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
-            "    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;"
-            "    setter.call(c, text);"
-            "  } else {"
-            "    c.focus();"
-            "    let ok = false;"
-            "    try { ok = document.execCommand('insertText', false, text); } catch (e) {}"
-            "    if (!ok || !(c.innerText || '').trim()) {"
-            "      c.innerText = text;"
-            "      c.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: text}));"
-            "    }"
-            "  }"
-            "  c.dispatchEvent(new Event('input', {bubbles: true}));"
-            "  c.dispatchEvent(new Event('change', {bubbles: true}));"
+            "  const sel = window.getSelection(); const range = document.createRange();"
+            "  range.selectNodeContents(c); sel.removeAllRanges(); sel.addRange(range);"
             "  return before;"
             "})()"
-        )
-        baseline = int(self.cdp.evaluate(set_expr) or 0)
+        ) or 0)
+        if baseline < 0:
+            return -1
+
+        inserted = False
+        try:
+            # CDP 的 Input.insertText 是受信任输入，React/ProseMirror 这类框架能感知
+            self.cdp.call("Input.insertText", {"text": prompt})
+            inserted = True
+        except Exception:
+            inserted = False
+        if not inserted:
+            self.cdp.evaluate(
+                "(() => {"
+                f"  const c = document.querySelector({comp});"
+                "  if (!c) return false;"
+                "  c.focus();"
+                "  try { document.execCommand('insertText', false, " + text + "); }"
+                "  catch (e) { c.innerText = " + text + "; c.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: " + text + "})); }"
+                "  return true;"
+                "})()"
+            )
+        time.sleep(0.35)
+
         send = self.adapter.get("send") or ""
         if send:
-            self.cdp.evaluate(
-                "(() => { const s = document.querySelector(%s); if (s) { s.click(); return true; } return false; })()"
-                % json.dumps(send)
+            click_js = (
+                "(() => { const b = document.querySelector(%s);"
+                "  if (b && !b.disabled) { b.click(); return true; } return false; })()" % json.dumps(send)
             )
+            clicked = bool(self.cdp.evaluate(click_js))
+            if not clicked:
+                time.sleep(0.6)  # 有些框架要等一拍才把按钮 enable
+                clicked = bool(self.cdp.evaluate(click_js))
+            if not clicked:
+                self._press_enter()
         else:
-            # 没有独立发送按钮：用 CDP 发一个受信任的 Enter
-            self.cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-            self.cdp.call("Input.dispatchKeyEvent", {"type": "char", "key": "Enter", "text": "\r"})
-            self.cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+            self._press_enter()
         return baseline
 
     def _status(self) -> dict[str, Any]:
@@ -205,9 +220,10 @@ class CDPWorker:
             "  const s = sendSel ? document.querySelector(sendSel) : null;"
             "  const label = s ? ((s.textContent || '').trim()) : '';"
             "  const disabled = s ? !!s.disabled : false;"
-            f"  const bSel = {busy_sel};"
+            "  const bSel = " + busy_sel + ";"
             "  const bEl = bSel ? document.querySelector(bSel) : null;"
-            f"  const busy = !!bEl || disabled || new RegExp({pat}).test(label);"
+            # 有 busy_selector 时以它为准（“发送 disabled”只代表输入框为空，不代表在生成）
+            f"  const busy = bSel ? (!!bEl || new RegExp({pat}).test(label)) : (disabled || new RegExp({pat}).test(label));"
             f"  return {{count: document.querySelectorAll({msgs}).length, busy, label}};"
             "})()"
         )
