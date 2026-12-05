@@ -1,4 +1,4 @@
-﻿"""
+"""
 Task-Queue + Active-Worker Local Whiteboard Controller (FastAPI).
 Listens strictly on 127.0.0.1.
 
@@ -1655,6 +1655,18 @@ def cdp_probe(req: CdpPortRequest, request: Request) -> dict[str, Any]:
             "output": (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")}
 
 
+@app.post("/cdp/probe-deep")
+def cdp_probe_deep(req: CdpPortRequest, request: Request) -> dict[str, Any]:
+    """输入区深度探测：处理 contenteditable 输入框 + 图标按钮（豆包这类页面）。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="loopback only")
+    script = CDP_BASE / "examples" / "cdp_probe_deep.py"
+    proc = subprocess.run([sys.executable, str(script), "--port", str(req.port)],
+                          cwd=str(CDP_BASE), capture_output=True, text=True, encoding="utf-8", timeout=90)
+    return {"ok": proc.returncode == 0,
+            "output": (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")}
+
+
 @app.post("/cdp/selftest")
 def cdp_selftest(req: CdpSelftestRequest, request: Request) -> dict[str, Any]:
     """干跑：只注入一条 prompt 并提取结果，不接白板。"""
@@ -2528,6 +2540,7 @@ def submit_page() -> str:
   <div class="row" style="flex-wrap:wrap;">
     <button onclick="cdpCall('browser-start')">① 启动浏览器（带调试端口）</button>
     <button onclick="cdpCall('probe')">② 探测页面</button>
+    <button onclick="cdpCall('probe-deep')">②b 深度探测输入区</button>
     <button onclick="cdpCall('selftest')">③ 干跑一个问题</button>
     <button onclick="cdpCall('worker-start')">④ 接进白板</button>
     <button onclick="cdpCall('worker-stop')">停止这个 Worker</button>
@@ -2584,6 +2597,7 @@ def submit_page() -> str:
       const map = {
         'browser-start': '/cdp/browser/start',
         'probe': '/cdp/probe',
+        'probe-deep': '/cdp/probe-deep',
         'selftest': '/cdp/selftest',
         'worker-start': '/cdp/workers/start',
         'worker-stop': '/cdp/workers/stop',
