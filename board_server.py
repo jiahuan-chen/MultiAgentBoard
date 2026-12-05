@@ -267,7 +267,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.2"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -1540,7 +1540,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.4.0",
+            "version": "0.4.2",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),

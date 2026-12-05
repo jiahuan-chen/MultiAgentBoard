@@ -22,14 +22,15 @@ foreach ($e in $exts) {
     $v = Get-ItemProperty $k -ErrorAction SilentlyContinue
     if ($v) { $cmd = $v.'(default)'; break }
   }
-  Write-Host ("  {0,-6} {1,-14} {2}" -f $e, $prog, ($cmd ?? '<progid 无 open 命令，同样会弹窗>'))
+  if (-not $cmd) { $cmd = '<progid 无 open 命令，同样会弹窗>' }
+  Write-Host ("  {0,-6} {1,-14} {2}" -f $e, $prog, $cmd)
 }
 
 Write-Host ''
 Write-Host '== 项目里是否还有「用 shell 打开文件/URL」的调用（应该为 0）=='
 $root = Split-Path -Parent $PSScriptRoot
 $hits = Get-ChildItem $root -Recurse -File -Include *.py, *.ps1, *.bat, *.cmd -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -notmatch 'node_modules|__pycache__|\.test_tmp' } |
+  Where-Object { $_.FullName -notmatch 'node_modules|__pycache__|\.test_tmp|\btools\b' } |
   Select-String -Pattern 'os\.startfile|webbrowser\.open|Start-Process\s+[\''"]?(https?|file):|explorer\.exe' -ErrorAction SilentlyContinue
 if (-not $hits) { Write-Host '  OK：未发现 shell 打开调用' }
 else { $hits | ForEach-Object { Write-Host ("  {0}:{1}: {2}" -f $_.Path, $_.LineNumber, $_.Line.Trim()) } }

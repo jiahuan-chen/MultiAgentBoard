@@ -43,6 +43,7 @@ function Set-Assoc([string]$ext, [string]$progId, [string]$label, [string]$exe) 
 Set-Assoc '.md'   'Markdown'    'Markdown 文档' $mdExe
 Set-Assoc '.log'  'LogFile'     '文本日志'      $logExe
 Set-Assoc '.json' 'VSCode.json' 'JSON 文件'     $jsonExe
+Set-Assoc '.txt'  'TextFile'    '文本文件'      $logExe
 
 Write-Host ''
 Write-Host '验证（应能直接打开、不再弹「没有与之关联的应用」）：'
