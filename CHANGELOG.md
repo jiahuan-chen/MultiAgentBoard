@@ -2,6 +2,41 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 深夜 — v0.7.0 会话驻留 Worker（宿主维持长轮询）
+
+**定调**：不再继续优化「唤醒」；**长轮询必须由宿主程序维持**，不能指望 Agent 回答完一次后自己持续运行。
+
+### 新增 `examples/resident_worker.py`
+
+- 宿主进程负责：register / heartbeat / **长轮询 claim（`--wait-sec` ≤60）** / 执行期 **renew** / submit / release；
+- Agent 只是**执行器**：每个任务被调用一次，输出 JSON 由宿主提交（`--executor-cmd` 模板、`--executor-mock`；
+  后续可加 HTTP/MCP adapter）；
+- **会话驻留**：`--session-dir/session.jsonl` 追加任务与输出，构造 prompt 时自动带上最近 6 轮摘要，
+  执行器可据此延续同一会话；
+- `--run-id` 可只服务指定 run；执行失败/输出非法 → `release` 回池并记日志；
+- 执行期间按 `--renew-sec` 续租：Agent「想得久」不会被判超时回收；
+- 执行器契约：命令模板占位符 `{prompt_file} {task_file} {output_file} {agent_id} {stage}`，
+  或 `--executor-stdout` 直接读 stdout JSON；同时注入 `MAB_*` 环境变量。
+
+### 边界（写清楚，避免误解）
+
+- 本组件解决的是「**宿主持续运行 + 长轮询 + 续租**」，不是「Agent 自主唤醒」；
+- 对话型 agent 仍然只在被调用时产出——这正是它的运行方式，不需要它自己保活；
+- 真实 LLM 执行器需要提供 CLI/API 入口；当前机器 PATH 上没有 `dsh` 命令，需按 `--executor-cmd` 接线。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V070_RESIDENT_ANSWER_WITH_RENEW: YES (attempts=1, 5s executor > 3s exec timeout)
+V070_RESIDENT_REVIEW: YES
+V070_RESIDENT_FULL_RUN: YES -> 20261205_213328-169cf340.md
+```
+
+（5 秒执行器 > 3 秒 exec timeout，靠宿主续租仍 `attempts=1`；整场 run 由驻留 Worker 自动走完并归档。）
+
+
 ## 2026-12-05 深夜 — v0.6.1 按上一轮评审修「真 bug」
 
 上一轮 run `63b66b44`（评审 v0.6.0）确认的缺陷，逐条修复：

@@ -76,6 +76,18 @@ def object_all(run_id: str, aids: list[str]) -> None:
         req_json("POST", "/tasks/submit", {"agent_id": aid, "task_id": c["task_id"], "lease_id": c["lease_id"], "payload": {"agree": True, "objections": [], "suggestions": []}})
 
 
+def wait_stage(run_id: str, stage: str, timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        _, st = req_json("GET", f"/runs/{run_id}")
+        last = st
+        if st.get("stage") == stage or st.get("stage") in ("failed", "completed"):
+            return st
+        time.sleep(0.5)
+    return last
+
+
 def main() -> None:
     tmp_root = PROJECT_ROOT / ".test_tmp"
     inbox = tmp_root / f"inbox_{uuid.uuid4().hex[:8]}"
@@ -559,6 +571,55 @@ def main() -> None:
         assert w2.get("ready") is True, w2
         print("V061_BRIDGE_READY_PROJECTION: YES")
         unsigned.shutdown()
+
+        # 5.11 v0.7.0：会话驻留 Worker（宿主维持长轮询 + 续租，Agent 只被执行器调用）
+        register("man1", ["answer", "review", "objection"])
+        register("manm", ["merge"])
+        register("res1", ["answer", "review", "objection"])
+        _, rrun = req_json("POST", "/runs", {
+            "question": "v070 resident worker test",
+            "required_agents": ["res1", "man1"], "min_participants": 2,
+            "merger_id": "manm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        rrid = rrun["run_id"]
+        resident = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "examples" / "resident_worker.py"),
+             "--server", BASE, "--agent-id", "res1", "--role", "常驻测试",
+             "--capabilities", "answer,review,objection", "--run-id", rrid,
+             "--session-dir", str(tmp_root / "res1_session"),
+             "--executor-mock", "--executor-sleep", "5", "--renew-sec", "1", "--wait-sec", "5"],
+            cwd=str(PROJECT_ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        bridges.append(resident)
+        for _ in range(30):
+            _, wl = req_json("GET", "/workers")
+            if any(w["agent_id"] == "res1" and w["status"] == "online" for w in wl["workers"]):
+                break
+            time.sleep(0.2)
+        answer(rrid, "man1", "man1 的答案：常驻 Worker 测试里的对照答案。")
+        st = wait_stage(rrid, "reviewing", timeout=20)
+        assert st["stage"] == "reviewing", st
+        res1_ans = [t for t in st["tasks"] if t["stage"] == "answering" and t["preferred_agent_id"] == "res1"][0]
+        assert res1_ans["status"] == "completed" and res1_ans["attempts"] == 1, res1_ans
+        print("V070_RESIDENT_ANSWER_WITH_RENEW: YES (attempts=1, 5s executor > 3s exec timeout)")
+        review(rrid, "man1", 8.5)
+        st = wait_stage(rrid, "merging", timeout=20)
+        assert st["stage"] == "merging", st
+        print("V070_RESIDENT_REVIEW: YES")
+        merge(rrid, "manm", 0.85, [])
+        st = wait_stage(rrid, "objecting", timeout=20)
+        assert st["stage"] == "objecting", st
+        _, oc = req_json("POST", "/tasks/claim", {"agent_id": "man1", "run_id": rrid})
+        if oc.get("has_task"):
+            req_json("POST", "/tasks/submit", {
+                "agent_id": "man1", "task_id": oc["task_id"], "lease_id": oc["lease_id"],
+                "payload": {"agree": True, "objections": [], "suggestions": []},
+            })
+        st = wait_stage(rrid, "completed", timeout=25)
+        assert st["stage"] == "completed", st
+        assert st.get("output_path"), st
+        assert (tmp_root / "res1_session" / "session.jsonl").exists()
+        print("V070_RESIDENT_FULL_RUN: YES ->", str(st["output_path"]).split("\\")[-1])
 
         # 5.9b SSE 推送（run 快照 + 通知流）
         _, srun2 = req_json("POST", "/runs", {

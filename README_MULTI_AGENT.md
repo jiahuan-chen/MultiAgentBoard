@@ -75,6 +75,32 @@ python agent_worker.py --server http://127.0.0.1:8765 --bridge-state .\state\wb.
 
 安全边界：只接受 loopback；共享 token；指令白名单；回执签名；审计只追加。对话型 agent 没有 bridge_url，**不可控**，UI 只显示「仅 pull」。
 
+## 会话驻留 Worker（v0.7.0）
+
+**原则：长轮询由宿主程序维持，不依赖 Agent 回答完一次后自己持续运行。**
+
+```
+resident_worker.py（宿主常驻：register/heartbeat/长轮询 claim/续租/submit）
+        └── 每个任务调用一次「执行器」：CLI / API / MCP / mock
+```
+
+```powershell
+# mock 冒烟（不调模型）
+python examples\resident_worker.py --server http://127.0.0.1:8765 `
+  --agent-id res_arch --role "常驻架构师" --capabilities answer,review,objection `
+  --session-dir .\state\res_arch --executor-mock
+
+# 接真实 CLI（占位符：{prompt_file} {task_file} {output_file} {agent_id} {stage}）
+python examples\resident_worker.py --agent-id dsh_res --role "DSH 驻留" `
+  --executor-cmd "your-agent-cli --prompt {prompt_file} --out {output_file}"
+```
+
+要点：
+- 宿主负责长轮询（`--wait-sec` ≤60）、心跳、执行期续租（`--renew-sec`），Agent 不需要自己保活；
+- `--session-dir/session.jsonl` 记录每轮任务与输出，prompt 自动带最近 6 轮摘要，执行器可延续同一会话；
+- `--run-id` 可只服务某一场 run；执行失败/输出非法自动 `release` 回池；
+- 执行器输出 JSON 契约：answering `{"content"}` / reviewing `{"scores",...}` / merging `{"final_answer",...}` / objecting `{"agree",...}`。
+
 - `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报
 - `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
