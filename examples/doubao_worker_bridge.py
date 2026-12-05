@@ -35,11 +35,12 @@ def post(url: str, body: dict, timeout: int = 15) -> dict:
 
 
 class Bridge:
-    def __init__(self, server: str, agent_id: str, role: str, capabilities: list[str], workdir: Path):
+    def __init__(self, server: str, agent_id: str, role: str, capabilities: list[str], workdir: Path, release_after: float = 45.0):
         self.base = server.rstrip("/")
         self.agent_id = agent_id
         self.role = role
         self.capabilities = capabilities
+        self.release_after = release_after
         self.pending = workdir / "pending"
         self.answers = workdir / "answers"
         self.done = workdir / "done"
@@ -47,6 +48,10 @@ class Bridge:
         for d in (self.pending, self.answers, self.done, self.expired):
             d.mkdir(parents=True, exist_ok=True)
         self.log_path = workdir / "bridge.log"
+        self.remind_path = workdir / "REMINDERS.md"
+        self.resume_path = workdir / "RESUME"
+        self.human_wait: set[str] = set()
+        self.paused = False
         self.stop = threading.Event()
 
     def log(self, msg: str) -> None:
@@ -88,6 +93,13 @@ class Bridge:
             time.sleep(0.5)
         return None
 
+    def _remind(self, task_id: str, run_id: str | None, stage: str) -> None:
+        line = (f"- [{time.strftime('%Y-%m-%d %H:%M:%S')}] run={run_id} task={task_id} stage={stage} "
+                f"已主动 release 回池并暂停领取。**请手动唤醒豆包**：写入 answers/{task_id}.json 后桥接自动恢复提交；"
+                f"或 touch RESUME 文件恢复领取。\n")
+        with open(self.remind_path, "a", encoding="utf-8") as f:
+            f.write(line)
+
     def run(self) -> None:
         while not self.stop.is_set():
             try:
@@ -101,6 +113,21 @@ class Bridge:
         self.log("bridge online, polling tasks")
 
         while not self.stop.is_set():
+            # 暂停领取：等待人工唤醒（写答案文件）或 RESUME 标志；心跳保持，不注销不离会
+            if self.paused:
+                if self.resume_path.exists():
+                    try:
+                        self.resume_path.unlink()
+                    except OSError:
+                        pass
+                    self.paused = False
+                    self.log("resumed by RESUME flag")
+                elif any((self.answers / f"{t}.json").exists() for t in self.human_wait):
+                    self.paused = False
+                    self.log("answer file appeared, resuming to submit")
+                else:
+                    time.sleep(1.0)
+                    continue
             try:
                 claimed = post(f"{self.base}/tasks/claim", {"agent_id": self.agent_id})
             except urllib.error.HTTPError as exc:
@@ -126,14 +153,23 @@ class Bridge:
             task_file = self.pending / f"{task_id}.json"
             with open(task_file, "w", encoding="utf-8") as f:
                 json.dump(claimed, f, ensure_ascii=False, indent=2)
-            deadline = float(claimed.get("lease_expires_at") or (time.time() + 55)) - 3.0
+            lease_deadline = float(claimed.get("lease_expires_at") or (time.time() + 55)) - 3.0
+            deadline = min(lease_deadline, time.time() + self.release_after)
             self.log(f"claimed task={task_id} run={claimed.get('run_id')} stage={stage} lease={lease_id} deadline_in={deadline - time.time():.0f}s; waiting for doubao answer")
 
             try:
                 payload = self.wait_answer(task_id, deadline)
                 if payload is None:
+                    # 改进：N 秒无答案主动 release 回池（P0）+ 暂停领取 + 提醒人工唤醒，避免空转重领循环
+                    try:
+                        post(f"{self.base}/tasks/release", {"agent_id": self.agent_id, "task_id": task_id, "lease_id": lease_id})
+                    except Exception as exc:
+                        self.log(f"release failed (will fall back to lease expiry): {exc}")
+                    self.human_wait.add(task_id)
+                    self.paused = True
+                    self._remind(task_id, claimed.get("run_id"), stage)
                     os.replace(task_file, self.expired / f"{task_id}.json")
-                    self.log(f"task={task_id} lease expired without answer, released back to queue")
+                    self.log(f"task={task_id} no answer in {self.release_after:.0f}s -> released + paused; reminder written, waiting for human wake")
                     continue
 
                 self.log(f"task={task_id} answer file found, submitting")
@@ -144,6 +180,7 @@ class Bridge:
                     "payload": payload,
                 })
                 self.log(f"submitted task={task_id} -> {res.get('stage')}")
+                self.human_wait.discard(task_id)
                 os.replace(task_file, self.done / f"{task_id}.json")
                 ans = self.answers / f"{task_id}.json"
                 if ans.exists():
@@ -164,10 +201,11 @@ def main() -> None:
     p.add_argument("--role", default="知识管理与学习体系顾问")
     p.add_argument("--capabilities", default="answer,review,objection")
     p.add_argument("--workdir", required=True)
+    p.add_argument("--release-after", type=float, default=45.0, help="领任务后 N 秒无答案主动 release 并暂停领取+提醒人工唤醒")
     args = p.parse_args()
     bridge = Bridge(args.server, args.agent_id, args.role,
                     [c.strip() for c in args.capabilities.split(",") if c.strip()],
-                    Path(args.workdir))
+                    Path(args.workdir), release_after=args.release_after)
     try:
         bridge.run()
     except KeyboardInterrupt:
