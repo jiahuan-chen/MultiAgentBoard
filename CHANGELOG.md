@@ -2,6 +2,13 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-06 05:25 — 深挖：WPS 云盘窗口为何失忆（未复现，已布哨兵）
+
+- **定位到的结构性原因**：`输出为PDF` 是 Cloud Files 占位目录；WPS云盘有两个桌面命名空间入口（现行 `…22` 可解析，旧 `…20` 已不可解析）；WPS 整体重启（`qingrestart`）会在同一秒重写全部入口注册（01:29:35），首个弹窗紧随其后（01:29:36）。
+- **实验排除**：改写注册表值、删建导航入口、外壳广播、重启 `wpscloudsvr`、现行/旧入口开窗、临时改坏入口目标——都不能让窗口失忆（详见 HANDOFF「深挖」一节）。源头机制尚未复现。
+- 新增 `tools\explorer_zombie_guard.ps1`（哨兵：记录进程/注册表/云盘窗口变化，失忆窗口自动关闭并留证，清理残留弹窗）、`tools\start_zombie_guard.ps1`、`tools\stop_zombie_guard.ps1`。
+- 实验期间临时改动过 HKCU `…22` 命名空间键与导航入口，均已还原并验证（`Shell.NameSpace` 可解析、入口值正确）。
+
 ## 2026-12-06 05:00 — 弹窗根因定罪：僵尸资源管理器窗口触发"重新导航"，已处置
 
 **结论**：弹窗 = 某个状态异常的资源管理器窗口（「输出为PDF」，WPS 云盘目录，shell 查不到其位置）在桌面目录树内批量文件变动时触发 `explorerframe.dll!CheckAndReNavigateToParentTask::_RenavigateToParent`，经 `windows.storage.dll!ShellExecuteProvider::Provider → CShellExecute::ExecuteNormal` 打开失败后 `_TryErrorMsgBox` 弹框。关闭该窗口后，同一突发探针两轮均为 0 弹窗。详见 HANDOFF 顶部「★」一节。

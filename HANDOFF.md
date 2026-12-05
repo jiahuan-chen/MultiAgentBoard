@@ -15,6 +15,32 @@
 - **复发时怎么办**：运行 `tools\explorer_window_check.ps1`，带 `<== ZOMBIE` 标记的窗口就是元凶，加 `-CloseZombies` 关掉；`-CloseDialogs` 清残留弹窗。WPS 云盘目录下开资源管理器窗口容易复现，**在修好 WPS 云盘之前尽量别在 `WPS云盘` 里开着窗口跑会批量改文件的 agent**。彻底不受影响的办法是把本仓库移出桌面目录树（未做，属用户决策）。
 - **定罪工具**（都在 `tools\`，只读、无需提权）：`dialog_stack.ps1`（弹窗线程调用栈）、`caller_scan.ps1`（找卡在 CShellExecute 的线程）、`rpc_client_scan.ps1`（全系统找 RPC 客户端线程＝发起方）、`stack_pointers.ps1`（顺着栈上的指针捞目标字符串）、`pdb_symbols.ps1`（下载微软公开 PDB 到 `D:\downloads` 并把地址翻成函数名）、`sym_enum.ps1`、`sym_resolve.ps1`、`thread_probe.ps1`、`worker_catch.ps1`/`shell_execute_catch.ps1`（高速采样抓现行）、`burst_one.ps1`（受控突发）、`dialog_list.ps1`。
 
+### 深挖：窗口为什么会失忆（2026-12-06 05:25）
+
+**状态：源头机制未能在实验中复现；范围已大幅缩小，并布了哨兵——下次复发会自动留证并自动关窗。**
+
+**已确认的事实**
+
+1. `输出为PDF` 及其上级不是普通目录，是 Windows **Cloud Files（云文件占位符）目录**：属性带 `ReparsePoint`，标签 `0x9000601a`（`IO_REPARSE_TAG_CLOUD_F`）。同步根登记在 `HKLM\…\Explorer\SyncRootManager\WPSCloudProvider!…!603915818!WPS云盘`，由 `wpscloudsvr.exe` 提供。
+2. WPS云盘在系统里有**两个**桌面命名空间入口，指向同一个本地目录：`{EEEEFCF7-867B-4FA2-9ABD-884CF531B622}`（现行，HKCU `Desktop\NameSpace`，导航栏固定，可正常解析）和 `{…884CF531B620}`（旧，HKCU `MyComputer\NameSpace`「此电脑」下，**现在解析不了**：`Shell.NameSpace()` 返回空，`explorer.exe "::{…20}\…"` 会退回「文档」）。
+3. 时间线：12-03 20:07:52 WPS「输出为PDF」建目录，20:07:58 更新同步根 → 12-06 **01:29:30** `wpscloudsvr` 以 `/start_from=qingrestart`（WPS **整体重启**）启动 → **01:29:35 四个命名空间注册表项同秒被重写（含 HKLM）** → **01:29:36 首个弹窗**。
+4. 弹窗发起方线程栈上有 `::{EEEEFCF7-867B…`（即 WPS 云盘命名空间）和目标路径字符串。
+
+**已用实验排除**（在「输出为PDF」开着窗口时做 300 文件突发，全部 0 弹窗、窗口健康）
+
+- 只改写 CLSID 键的值；把导航栏入口**删掉再重建**；广播 `SHCNE_UPDATEDIR / UPDATEITEM / ASSOCCHANGED`。
+- **重启 `wpscloudsvr`**：5 秒内自愈（`/start_from=qingnse`），且这种普通重启**不重写**注册表。
+- 经现行入口 `…22` 或普通路径打开窗口：都健康。经旧入口 `…20` 打开：直接退回「文档」。
+- 把 `…22` 的 `TargetFolderPath` 临时改坏（只改到 HKCU，HKLM 无权限）：只得到一个「位置不可用」对话框（来自另一个 explorer 进程），**不是**「无关联」弹窗——说明“目录找不到”走的是另一条报错路径。
+
+**最可能、但尚未证实的解释**：那个窗口是通过“入口”定位的；WPS 整体重启的全量初始化把入口重写成了无法解析的状态（旧入口 `…20` 现在就处于这种状态）；入口坏了，窗口就失忆。要坐实必须真实经历一次“WPS 整体重启 + 输出为PDF”，需要用户在场，不宜由 agent 擅自重启 WPS。
+
+**哨兵（已在后台运行，非自启动）**：`tools\explorer_zombie_guard.ps1`，配 `start_zombie_guard.ps1` / `stop_zombie_guard.ps1`。每 5 秒巡检并写 `logs\zombie_guard.log`：新出现的 `wps / wpscloudsvr / explorer` 进程及命令行（`PROC` 行）、5 个 WPS 相关注册表项被改写（`REG` 行）、WPS 云盘目录内窗口的开/关（`CLOUDWIN` 行）；窗口一旦失忆立即记 `ZOMBIE` 行并关闭（`-NoClose` 可改为只观察）；顺带关闭残留的 `Explorer.EXE` 无关联弹窗（`-NoDialogClose` 关闭此行为）。稳态开销约 1.5% 单核、184 MB。启动用的是当前 PowerShell 的可执行文件；若启动失败改用 `powershell.exe -File tools\explorer_zombie_guard.ps1`（脚本按 5.1 兼容编写、纯 ASCII）。
+
+**复发后怎么定罪**：打开 `logs\zombie_guard.log`，找 `ZOMBIE` 行，看它前面 1 分钟内的 `PROC`（谁重启了）、`REG`（哪个键被重写）、`CLOUDWIN`（哪个窗口、何时开）。
+
+**实验残留**：HKCU `…22` 键的 last-write 时间被实验改过，值已全部还原；备份在 `logs\clsid_b22_backup.reg`、`logs\clsid_b22_hklm_backup.reg`、`logs\namespace_b22_backup.reg`（logs 不入库）。
+
 ## 来源与现状
 
 - 原项目：Antigravity 工作区 `D:\Agents\Workspace\Antigravity`，会话「修复多Agent系统缺陷」（id `fec923fa-14b1-4d03-960c-b408829852bf`）。
