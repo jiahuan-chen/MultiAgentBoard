@@ -973,6 +973,37 @@ def _current_blocker(run: BoardRun, now: float) -> dict[str, Any] | None:
     }
 
 
+def _current_turn(run: BoardRun) -> dict[str, Any]:
+    """当前轮到谁：网页上直观显示"这一轮在等哪个 agent"。"""
+    if run.stage in ("completed", "failed"):
+        return {"stage": run.stage, "waiting_on": [], "label": "已结束", "tasks": []}
+    if run.stage == "waiting_quorum":
+        return {
+            "stage": "waiting_quorum",
+            "waiting_on": list(run.required_agents),
+            "label": "等待集结（" + ("、".join(run.required_agents) or "任意在线 agent") + "）",
+            "tasks": [],
+        }
+    stage = run.paused_stage if run.stage == "paused" and run.paused_stage else run.stage
+    tasks = [t for t in run.tasks if t.stage == stage and t.status not in ("completed", "dropped")]
+    waiting: list[str] = []
+    detail: list[dict[str, Any]] = []
+    for t in tasks:
+        who = t.assigned_to or t.preferred_agent_id or "?"
+        if who not in waiting:
+            waiting.append(who)
+        detail.append(
+            {
+                "task_id": t.task_id,
+                "agent_id": who,
+                "status": t.status,
+                "target_answer_id": t.target_answer_id,
+            }
+        )
+    suffix = "（" + "、".join(waiting) + "）" if waiting else "（推进中）"
+    return {"stage": stage, "waiting_on": waiting, "label": stage + suffix, "tasks": detail}
+
+
 def _serialize_run(run: BoardRun) -> dict[str, Any]:
     hide_authors = run.stage in ("waiting_quorum", "answering", "reviewing")
     answers_view = [
@@ -1055,6 +1086,7 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "objections": [asdict(o) for o in run.objections],
         "output_path": run.output_path,
         "current_blocker": _current_blocker(run, time.time()),
+        "current_turn": _current_turn(run),
     }
 
 
@@ -1180,6 +1212,8 @@ def list_runs(stage: str | None = None) -> dict[str, Any]:
                     "created_at": r.created_at,
                     "participants": r.participants,
                     "current_stage_tasks": f"{done}/{len(cur)}",
+                    "current_turn": _current_turn(r)["label"],
+                    "waiting_on": _current_turn(r)["waiting_on"],
                     "supplement_done": r.supplement_done,
                     "output_path": r.output_path,
                     "paused_reason": r.paused_reason,
@@ -1840,6 +1874,9 @@ def result_page(run_id: str) -> str:
     body {{ font-family: system-ui, sans-serif; max-width: 920px; margin: 32px auto; padding: 0 16px; line-height: 1.6; }}
     .card {{ border: 1px solid #ddd; border-radius: 8px; padding: 14px; margin-top: 16px; background: #fafafa; }}
     .badge {{ display: inline-block; padding: 2px 10px; border-radius: 12px; background: #dbeafe; color: #1e40af; font-weight: 600; }}
+    .turn {{ background: #eff6ff; border: 1px solid #93c5fd; }}
+    .turnname {{ font-size: 20px; font-weight: 700; color: #1d4ed8; }}
+    .turnstage {{ color: #475569; font-size: 13px; }}
     .err {{ background: #fee2e2; color: #991b1b; }}
     pre {{ white-space: pre-wrap; word-break: break-word; background: #fff; padding: 10px; border-radius: 6px; border: 1px solid #eee; }}
   </style>
@@ -1869,9 +1906,15 @@ def result_page(run_id: str) -> str:
       if (!res.ok) {{ document.getElementById('app').textContent = '未找到该任务'; return; }}
       const d = await res.json();
       const badge = document.getElementById('stage');
-      badge.textContent = d.stage;
+      badge.textContent = (d.current_turn && d.current_turn.label) ? d.current_turn.label : d.stage;
       if (d.stage === 'failed' || d.stage === 'paused') badge.classList.add('err');
-      let html = `<div class="card"><b>问题：</b>${{d.question}}<br/><b>参与者：</b>${{(d.participants || []).join(', ') || '等待集结'}} | <b>Merger：</b>${{d.merger_id || '-'}}<br/><b>当前阶段进度：</b>${{d.progress.current_stage_tasks}}`;
+      let html = '';
+      if (d.current_turn) {{
+        const t = d.current_turn;
+        const who = (t.waiting_on && t.waiting_on.length) ? t.waiting_on.join('、') : (d.stage === 'completed' ? '—' : '无（推进中）');
+        html += `<div class="card turn"><b>本轮轮到：</b><span class="turnname">${{who}}</span> <span class="turnstage">（阶段：${{t.stage}}，进度 ${{d.progress.current_stage_tasks}}）</span></div>`;
+      }}
+      html += `<div class="card"><b>问题：</b>${{d.question}}<br/><b>参与者：</b>${{(d.participants || []).join(', ') || '等待集结'}} | <b>Merger：</b>${{d.merger_id || '-'}}<br/><b>当前阶段进度：</b>${{d.progress.current_stage_tasks}}`;
       if (d.error) html += `<br/><b style="color:#991b1b">失败原因：</b>${{d.error}}<br/><b>缺席列表：</b>${{(d.absent_agents || []).join(', ')}}`;
       if (d.output_path) html += `<br/><b>Obsidian 归档路径：</b><code>${{d.output_path}}</code>`;
       html += `</div>`;
@@ -1897,7 +1940,7 @@ def result_page(run_id: str) -> str:
         html += `<div class="card"><h3>汇总得分榜</h3><pre>${{JSON.stringify(d.score_board, null, 2)}}</pre></div>`;
       }}
       if (d.tasks && d.tasks.length) {{
-        html += `<div class="card"><h3>任务队列与租约状态</h3><pre>${{d.tasks.map(t => `[${{t.stage}}] ${{t.task_id}} | ${{t.status}} | pref=${{t.preferred_agent_id}} | assigned=${{t.assigned_to}} | attempts=${{t.attempts}} | orphaned=${{t.orphaned}}`).join('\\n')}}</pre></div>`;
+        html += `<div class="card"><h3>任务队列与租约状态（括号内=现在轮到谁）</h3><pre>${{d.tasks.map(t => `[${{t.stage}}] ${{t.task_id}} | ${{t.status}} | 轮到=${{t.assigned_to || t.preferred_agent_id}} | attempts=${{t.attempts}} | orphaned=${{t.orphaned}} | 租约至=${{t.lease_expires_at ? new Date(t.lease_expires_at * 1000).toLocaleTimeString() : '-'}}`).join('\\n')}}</pre></div>`;
       }}
       if (d.answers && d.answers.length) {{
         html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}<pre>${{a.content}}</pre></div>`).join('') + `</div>`;

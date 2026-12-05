@@ -2,6 +2,32 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 晚 — v0.4.2 修 Explorer 关联弹窗 + 页面显示「本轮轮到谁」
+
+### 1. Explorer「该文件没有与之关联的应用」弹窗
+
+**排查**：该弹窗是 Windows 在 `ShellExecute` 打开**未关联扩展名**时弹的。本机实测：
+`.md` 的 Markdown progid 已指向 Obsidian（正常）、`http/https` 有 Chrome/Edge（正常），但
+**`.log` 与 `.json` 完全没有关联**——而白板/桥接每次运行都会产出 `.log`/`.json`，任何一次打开都会弹。
+
+**修复**：
+- 新增 `tools/fix_file_associations.ps1`：在 HKCU 注册 `.md→Obsidian`、`.log→记事本`、`.json→VS Code`（只写当前用户，不动 UserChoice，不需要管理员）。
+- 新增 `tools/audit_shell_open.ps1`：列出仍无关联的扩展名，并扫描项目内是否还有 `os.startfile / webbrowser.open / Start-Process <url|file>` 调用。
+- 已在本机执行并验证：`.log` 双击/`Start-Process` 现在会正常拉起记事本，不再弹窗。
+- 纪律写入 `README_MULTI_AGENT.md`：agent 不要用 shell 打开 URL/文件，路径当文本给用户。
+
+### 2. 页面显示「当前轮到哪个 agent」
+
+- 新增 `_current_turn(run)`，`GET /runs/{id}` 与 `GET /runs` 返回：
+  `{stage, waiting_on[], label:"answering（workbuddy_main）", tasks[]}`；
+- `/runs/{id}/view`：阶段徽标直接显示 `label`（括号内是当前 agent），页面顶部新增「本轮轮到：<agent>」大字块；
+- 任务列表每行增加 `轮到=<agent>` 与 `租约至=<本地时间>`，一眼能看出卡在谁身上。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过（新增 `current_turn` 断言）；8767 冒烟页面 200，含「本轮轮到」块与 `current_turn` 字段。
+
+
 ## 2026-12-05 傍晚 — v0.4.0 任务生命周期 + 监督器 + 阻塞告警（解决 Worker「假在线」）
 
 **背景**：注册/心跳只能证明“连接在”，不能证明“此时能接题”。旧状态机只有 `pending/leased/completed`，claim 之后没有任何“是否真的开始干”的信号，于是出现两种坏情况：① 常驻桥 claim 后等人工答案，租约到期反复重领（attempts 涨到 4–9，占住宿主位）；② 对话型 Agent 被派活后没人叫醒，任务静默挂死，整场 run 永远不归档。

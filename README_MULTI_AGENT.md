@@ -83,3 +83,32 @@ pending ──claim──> awaiting_ack ──ack──> running ──submit─
 ## 归档与知识库规矩
 
 成稿归档到 `OBSIDIAN_INBOX_DIR`。若指向 `D:\Documents\knowledge\inbox`，须遵守该库 `AGENTS.md`：AI 只写 inbox、不碰 wiki/raw、不删文件、不代提交 git。
+
+## 当前轮到谁（current_turn）
+
+`GET /runs/{id}` 与 `GET /runs` 都返回 `current_turn`：
+
+```json
+{"stage": "answering", "waiting_on": ["workbuddy_main"],
+ "label": "answering（workbuddy_main）",
+ "tasks": [{"task_id": "...", "agent_id": "workbuddy_main", "status": "pending"}]}
+```
+
+- 阶段徽标直接显示 `label`（括号里就是现在该谁动），页面顶部有「本轮轮到：<agent>」大字块；
+- 任务列表每行带 `轮到=<agent>`，同时显示 `租约至=<本地时间>`；
+- `waiting_on` 为空且未结束 = 阶段推进中（没有具体 agent 在等）；`completed/failed` = 已结束。
+
+## 常见问题：Explorer 的「该文件没有与之关联的应用」
+
+现象：运行时反复弹 `Explorer.EXE — 该文件没有与之关联的应用来执行该操作`。
+
+排查结论：Windows 在有人 `ShellExecute`（双击 / `Start-Process <文件>` / `explorer <文件>`）打开**未关联扩展名**时弹它。
+本项目会产出 `.log / .json / .md`，其中 `.log`、`.json` 原先在本机**完全没有关联**，因此任何一次打开都会弹。
+
+修法：
+1. 跑一次 `tools/fix_file_associations.ps1`（只写 HKCU，不需要管理员）：
+   `.md → Obsidian`、`.log → 记事本`、`.json → VS Code`；
+2. `tools/audit_shell_open.ps1` 体检：列出仍无关联的扩展名，并扫描项目里是否还有 `os.startfile / webbrowser.open / Start-Process <url|file>` 这类调用；
+3. 纪律（已写入 `work/board/RULES.md`）：agent **不要**用 shell 打开 URL 或文件——把路径/链接当文本发给用户，需要打开时用固定 exe 路径（Obsidian/VS Code/Chrome）。
+
+若仍复现：记录弹窗前一瞬在做什么（哪个 agent、哪条命令），用 audit 脚本确认对应扩展名。

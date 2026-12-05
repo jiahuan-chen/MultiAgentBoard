@@ -267,6 +267,10 @@ def main() -> None:
         _, vsub = req_json("POST", "/tasks/submit", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"], "payload": {"content": "v1 answer"}})
         assert vsub["ok"], vsub
         print("V04_ACK_LIFECYCLE: YES (awaiting_ack -> running -> completed)")
+        _, vt = req_json("GET", f"/runs/{vid}")
+        assert vt["current_turn"]["waiting_on"], vt.get("current_turn")
+        assert vt["current_turn"]["label"].startswith("answering（"), vt.get("current_turn")
+        print("V042_CURRENT_TURN:", vt["current_turn"]["label"])
 
         # v2 连超 3 次（exec + ack + ack）→ blocked；v2 是必到成员 → run 暂停
         _, c2 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
