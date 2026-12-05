@@ -1,4 +1,4 @@
-# 接管说明（HANDOFF）
+﻿# 接管说明（HANDOFF）
 
 > 任何 agent 接手本项目，先读完本文件再动手。
 > 历次改动见 `CHANGELOG.md`；本项目已纳入 git 版本管理，`git log` 可查提交历史。
@@ -170,3 +170,21 @@
 活着的 board（pid 32040，cmdline 相对路径 `board_server.py`）是 **DSH 那份副本**，不是桌面这份。因此：桌面 git 里的 P0/P3/卡点横幅**没有在 live 生效**；run 885f7373 的归档 500 发生在 live 副本。要让桌面改进生效，必须**从桌面目录重启 board**——会丢内存中所有 run（含卡死的 885f7373）。此重启属人工决策，豆包未擅自执行。重启命令（Python312，端口默认 8765）：
 `Start-Process python -ArgumentList '"C:\Users\Windows\Desktop\MultiAgentBoard\board_server.py"' -WorkingDirectory 'C:\Users\Windows\Desktop\MultiAgentBoard'`
 （含空格路径必须整体加引号；数组参数不引号=已验证死路。）
+
+## 待修清单（豆包 run 63b66b44 定位，用户指示「先记住、稍后再修」）
+
+> 状态更新（v0.6.1）：A 档 1–4 已在 v0.6.1 修复；B 档第 6 项（cmd_id 幂等 + 审计补全）与第 8 项（human wait 超时自动 paused）已修；第 5、7 项仍未做。以下保留原清单供对照。\n> 说明：P0-1 的实现与清单建议不同——采用「board 侧探测 bridge /health + 缓存 + 降级」，而不是让 worker 停心跳或上报 ready；理由是停心跳会干扰 TTL/离线判定，探测失败保持上次值可避免抖动。
+
+A 档·一两行（下次开工先做这四条）：
+1. P0-2 `agent_worker.py` L196 `_seen_reclaim=0` → 启动时读当前 `reclaim_seq`，否则重启后首笔领取必被 release、白耗一次 attempts。
+2. P0-1 假在线：worker 心跳加 `ready` 布尔（offline/paused 时 ready=false），`_worker_available` 多判一个 `w.ready`；不要让 board 轮询 bridge /health。
+3. P1-1 回执签名改必填：`worker_command` 里 `if sig:` → 无 sig 即 502。
+4. P0-5 共享 state 文件按字段归属拆两个文件（bridge 独占控制字段 / worker 独占运行字段），或加文件锁。
+
+B 档·半天：
+5. P0-4 board 写端点统一 `X-Board-Token`，默认 token 启动时随机生成；register 校验 bridge_url 归属。
+6. P1-2/P1-5 `cmd_id` 幂等缓存；400/404/409 也写审计。
+7. 补轮判据改「分差<0.5 且 conf<0.80」（现为 OR，merger 多写未决就多一轮人工唤醒）；夹取时响应返回 `confidence_adjusted`。
+8. P1-7 `human_in_loop` 任务 orphan 后 HUMAN_WAIT_TIMEOUT（默认 600s）无人接 → run 自动 paused + level-3 通知（直接回应「卡在我这」）。
+
+验收用例（在 V060_CONTROL_PLANE 之外补 6 条）见归档 `D:\Documents\knowledge\inbox\*_63b66b44.md` 第 5 节。
