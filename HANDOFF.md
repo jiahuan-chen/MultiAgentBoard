@@ -30,7 +30,7 @@
 
 ## 生产切换注意事项（重要）
 
-- **原服务仍在 8765 运行**（进程从 `D:\Agents\Workspace\Antigravity` 启动），内存中有未完成讨论 run `445f9df5`（等待 workbuddy 异议）。**在该 run 完成前不要停原服务**，run 状态在内存中，重启即丢失。
+- **现 8765 由本目录 `board_server.py` 运行**（2026-12-05 起，原 Antigravity 服务已停）。历史 run `445f9df5`、`3f3da6c9` 均已归档 inbox。run 状态在内存中，重启即丢（归档留存）；重启前确认无进行中 run。
 - 切换步骤：等 run 完成归档 → 停原 8765 进程 → 在本目录 `.\start_workers.ps1`（默认即 8765+真实 inbox）→ 各 agent 重新注册。
 - 本机默认 `python` 为 3.13（无 fastapi）；生产用 `C:\Users\Windows\AppData\Local\Programs\Python\Python312\python.exe`，或给 3.13 装 requirements。启动脚本用 `-Python` 指定。
 
@@ -54,9 +54,21 @@
 3. **run 列表（已实现）**：`GET /runs`（可选 `?stage=` 过滤），按创建时间倒序返回摘要。
 4. `agent_worker.py --mock` 仅供协议联调，真实讨论必须配 API Key。
 
+## P0 + P3（2026-12-05 下午，豆包）
+
+**P0 数据与可放弃（已实现）**：
+1. `POST /tasks/release`：owner 主动放弃已领任务立即回池，重置 orphan 计时；非 owner/租约不符 409。
+2. submit 幂等键 `idempotency_key`：同 key 重复提交回放首次响应（回放在 status 校验之前），不重复落库。
+3. 序列化补字段：`/runs/{id}` tasks 增 `lease_id/lease_expires_at/pending_since`（attempts/orphaned 原有），answers 增 `content_len`。
+4. append-only `events[]` + `GET /runs/{id}/events` + `GET /events`（全局 worker 生命周期）；claim/submit/release/renew/orphan/lease_released/阶段切换/quorum/归档 均记事件。
+
+**P3 静态注册表 + 一键拉起（已实现）**：`workers_registry.json`（launch_cmd/cwd/capabilities/health_probe/pid）+ `GET /workers/registry`（running/pid/health 体检）+ `POST /workers/launch`（幂等 spawn）+ `POST /workers/stop`。仅常驻脚本型 worker 可控；对话型 agent 仍 pull。
+
+**剩余（下一轮）**：P1 SSE（只推 events）+ 富前端（租约倒计时/能力池）；P2 控制面（仅脚本型 + 鉴权 + 回执审计）；落库持久化 / token 预算 / 可选主持人。
+
 ## 本次验证
 
-`tests/test_multi_agent.py` 全过：quorum、租约重分配、续期延长、过期拒绝、盲评隔离、**补轮触发与最多1轮**、**孤儿化接手**、**run 列表过滤**、mock 端到端归档。临时产物全部落在项目内 `.test_tmp/` 并自动清理，不出文件夹。
+`tests/test_multi_agent.py` 全过：quorum、租约重分配、续期延长、过期拒绝、盲评隔离、**补轮触发与最多1轮**、**孤儿化接手**、**run 列表过滤**、mock 端到端归档。下午增 **P0（release/幂等/lease 序列化/events）与 P3（注册表/launch/stop）** 用例，全过。临时产物全部落在项目内 `.test_tmp/` 并自动清理，不出文件夹。
 
 ## 知识库规矩
 

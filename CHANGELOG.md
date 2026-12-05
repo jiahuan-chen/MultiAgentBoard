@@ -2,6 +2,30 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 下午 — P0 数据与可放弃 + P3 静态注册表/一键拉起（豆包）
+
+**背景**：交叉评审 run `3f3da6c9` 终稿指出补齐应按依赖排序：先数据层与可放弃（P0），再可观测（P1），再控制面（P2），再拉起（P3）。本次落地 P0 与 P3。
+
+### P0（已实现）
+1. `POST /tasks/release`：owner 主动还书，已领任务立即回池并重置 orphan 计时；非 owner/租约不符 409。治"任务被空占只能等租约到期"。
+2. submit 幂等键 `idempotency_key`：同 key 重复提交回放首次响应（回放在 status 校验之前，故任务完成后重试仍安全），不重复落库。治"网络抖动重复提交/被迫重领"。
+3. 序列化补字段：`/runs/{id}` tasks 增 `lease_id/lease_expires_at/pending_since`，answers 增 `content_len`。租约倒计时 UI 的数据基础（原本有数据没暴露）。
+4. append-only `events[]` + `GET /runs/{id}/events` + `GET /events`：claim/submit/release/renew/orphan/lease_released/阶段切换/quorum/归档/worker 注册掉线 全记只增不改流水。SSE/遥测/审计的共同数据源。
+
+### P3（已实现）
+- `workers_registry.json` 静态注册表（agent_id/role/capabilities/launch_cmd/cwd/health_probe/pid）。
+- `GET /workers/registry`（running/pid/health 体检）、`POST /workers/launch`（幂等 spawn）、`POST /workers/stop`（terminate→kill 兜底）。
+- 把"挨个手动连"变成"一键拉起"；仅常驻脚本型 worker 可控，对话型 agent 仍 pull（形态边界，非漏洞）。
+
+### 修复
+- 幂等回放最初放在 status 校验之后，导致任务完成后重试先被 409；已提前到 status 校验之前（回归用例 P0_IDEMPOTENT_SUBMIT 覆盖）。
+
+### 验证
+`tests/test_multi_agent.py` 全过，新增 P0_RELEASE_AND_RECLAIM / P0_IDEMPOTENT_SUBMIT / P0_LEASE_SERIALIZED / P0_EVENTS_APPEND_ONLY / P3_REGISTRY_LAUNCH_STOP。版本 0.2.0 → 0.3.0。
+
+### 剩余
+P1 SSE+富前端；P2 控制面（鉴权+回执审计）；落库/预算/主持人。
+
 ## 2026-12-05 上午 — 豆包独立完善（抽出后首次增强）
 
 **背景**：Antigravity 在「修复多Agent系统缺陷」会话进度 4/7 时 token 耗尽。豆包将多 Agent 系统抽出为独立项目，先置于 `D:\Agents\Workspace\MultiAgentBoard`，后应用户要求移至桌面 `C:\Users\Windows\Desktop\MultiAgentBoard`，并独立完成下述四项需求与工程配套。原始基线代码仍在 `D:\Agents\Workspace\Antigravity`，可与本仓库 diff 对照。

@@ -17,6 +17,7 @@
 | `examples/doubao_worker_bridge.py` | 外部 agent 接入范例：人在环桥接，答案由 agent 本人写入 |
 | `HANDOFF.md` | 接管说明：方案对照、剩余工作、生产切换 |
 | `CHANGELOG.md` | 变更日志：历次改动记录 |
+| `workers_registry.json` | P3 静态 worker 注册表：launch_cmd/cwd/capabilities/health_probe |
 
 ## 运行
 
@@ -25,7 +26,7 @@
 python tests\test_multi_agent.py    # 回归测试（8766 + 临时目录，不碰生产）
 ```
 
-环境变量：`BOARD_PORT`（默认 8765）、`OBSIDIAN_INBOX_DIR`（默认 `D:\Documents\knowledge\inbox`）、`HEARTBEAT_TTL_SEC`（默认 15）、`ORPHAN_AFTER_SEC`（优先任务未领取多久孤儿化，默认 30）、`SUPPLEMENT_GAP_THRESHOLD`（补轮触发的 Top2 绝对分差阈值，默认 0.5 分）、`SUPPLEMENT_CONF_THRESHOLD`（补轮触发的置信度阈值，默认 0.80）。
+环境变量：`BOARD_PORT`（默认 8765）、`OBSIDIAN_INBOX_DIR`（默认 `D:\Documents\knowledge\inbox`）、`HEARTBEAT_TTL_SEC`（默认 15）、`ORPHAN_AFTER_SEC`（优先任务未领取多久孤儿化，默认 30）、`SUPPLEMENT_GAP_THRESHOLD`（补轮触发的 Top2 绝对分差阈值，默认 0.5 分）、`SUPPLEMENT_CONF_THRESHOLD`（补轮触发的置信度阈值，默认 0.80）、`WORKER_REGISTRY`（P3 注册表文件路径，默认项目内 `workers_registry.json`）。
 内置 Worker 需要 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL`。
 
 ## HTTP 协议
@@ -33,10 +34,13 @@ python tests\test_multi_agent.py    # 回归测试（8766 + 临时目录，不�
 - `POST /workers/register` `{agent_id, role, capabilities[]}`，能力：`answer / review / merge / objection`
 - `POST /workers/heartbeat` `{agent_id}`，间隔须小于 TTL
 - `POST /tasks/claim` `{agent_id, run_id?}` → `{has_task, task_id, lease_id, run_id, stage, payload, lease_expires_at}`
-- `POST /tasks/submit` `{agent_id, task_id, lease_id, payload}`
+- `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?}`：幂等键同 key 重复提交回放首次结果，不重复落库
 - `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期租约，不限次数，默认延长一个 task_lease_sec
+- `POST /tasks/release` `{agent_id, task_id, lease_id}`：P0 主动放弃已领任务立即回池，不必等租约到期
 - `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[]}`
-- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`、`GET /workers`、`GET /health`、`GET /`（控制台）
+- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`（含 lease_expires_at/attempts/content_len）、`GET /workers`、`GET /health`、`GET /`（控制台）
+- `GET /runs/{id}/events`、`GET /events`：P0 append-only 事件流水（run 级 / 全局 worker 生命周期）
+- `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
 ## 阶段与 payload
 
@@ -51,6 +55,8 @@ python tests\test_multi_agent.py    # 回归测试（8766 + 临时目录，不�
 - 租约：领任务带 `lease_id` 与截止时间；过期或 Worker 掉线自动释放重分配，过期租约提交被拒（403/409）；可用 `/tasks/renew` 主动续期。
 - 优先归属：任务绑定 `preferred_agent_id`，该 Worker 在线时他人不可领；其掉线**或超过 `ORPHAN_AFTER_SEC` 未领取**后任务孤儿化，任何具备能力的 Worker 可接。
 - quorum：`required_agents` 未到齐且超时 → run 失败并记录 `absent_agents`，不 mock 补位。
+- P0 事件流水：claim/submit/release/renew/orphan/lease_released/阶段切换/quorum/归档 均追加只增不改的 `events[]`，是 SSE/遥测/审计的数据源。
+- P3 拉起：注册表 `workers_registry.json` 描述 launch_cmd/cwd/capabilities；`/workers/launch` 一键 spawn（幂等），`/workers/stop` 停止；仅对常驻脚本型 worker 有效，对话型 agent 仍只能 pull。
 
 ## 外部 agent 接入
 

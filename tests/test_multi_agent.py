@@ -83,6 +83,20 @@ def main() -> None:
     env["BOARD_PORT"] = str(PORT)
     env["OBSIDIAN_INBOX_DIR"] = str(inbox)
     env["ORPHAN_AFTER_SEC"] = "2.0"  # 加速孤儿化测试
+    # P3: 测试用静态注册表（落 .test_tmp，不出文件夹）
+    reg_path = tmp_root / "registry.json"
+    reg_path.write_text(json.dumps([{
+        "agent_id": "reg_mock",
+        "role": "registry launch test",
+        "capabilities": ["answer", "review", "objection"],
+        "launch_cmd": [sys.executable, str(PROJECT_ROOT / "agent_worker.py"),
+                       "--server", BASE, "--agent-id", "reg_mock", "--mock",
+                       "--interval", "0.3", "--heartbeat", "2.0"],
+        "cwd": str(PROJECT_ROOT),
+        "health_probe": None,
+        "pid": None,
+    }]), encoding="utf-8")
+    env["WORKER_REGISTRY"] = str(reg_path)
 
     server = subprocess.Popen(
         [sys.executable, str(PROJECT_ROOT / "board_server.py")],
@@ -264,6 +278,67 @@ def main() -> None:
             time.sleep(0.4)
         else:
             raise AssertionError(f"Full run did not complete: {fdata}")
+        # 7. P0: release 主动回池 + 幂等键 + lease 序列化 + events
+        for aid in ("r1", "r2"):
+            register(aid, ["answer", "review", "objection"])
+        register("rm", ["merge"])
+        _, prun = req_json("POST", "/runs", {
+            "question": "p0 release/idempotency/events test",
+            "required_agents": ["r1", "r2"], "min_participants": 2,
+            "merger_id": "rm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        pid = prun["run_id"]
+        _, rc = req_json("POST", "/tasks/claim", {"agent_id": "r1", "run_id": pid})
+        assert rc["has_task"]
+        bad_code, _ = req_json("POST", "/tasks/release", {"agent_id": "r2", "task_id": rc["task_id"], "lease_id": rc["lease_id"]})
+        assert bad_code == 409, bad_code
+        _, rel = req_json("POST", "/tasks/release", {"agent_id": "r1", "task_id": rc["task_id"], "lease_id": rc["lease_id"]})
+        assert rel["ok"] and rel["status"] == "pending", rel
+        _, rc2 = req_json("POST", "/tasks/claim", {"agent_id": "r1", "run_id": pid})
+        assert rc2["has_task"] and rc2["task_id"] == rc["task_id"] and rc2["lease_id"] != rc["lease_id"], rc2
+        print("P0_RELEASE_AND_RECLAIM: YES")
+        key = "idem-" + uuid.uuid4().hex[:8]
+        _, s1 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "ans r1"}, "idempotency_key": key})
+        assert s1["ok"], s1
+        _, s2 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "ans r1"}, "idempotency_key": key})
+        assert s2["ok"], s2
+        _, pr = req_json("GET", f"/runs/{pid}")
+        assert len(pr["answers"]) == 1, pr["answers"]
+        print("P0_IDEMPOTENT_SUBMIT: YES (answers=1 after retry)")
+        t0 = next(t for t in pr["tasks"] if t["task_id"] == rc2["task_id"])
+        assert t0["lease_expires_at"] is not None and t0["attempts"] >= 1, t0
+        assert pr["answers"][0]["content_len"] == len("ans r1"), pr["answers"]
+        print("P0_LEASE_SERIALIZED: YES")
+        _, ev = req_json("GET", f"/runs/{pid}/events")
+        kinds = {e["kind"] for e in ev["events"]}
+        assert {"claimed", "released", "submitted"}.issubset(kinds), kinds
+        _, gev = req_json("GET", "/events")
+        assert any(e["kind"] == "worker_registered" for e in gev["events"]), gev
+        print("P0_EVENTS_APPEND_ONLY: YES (kinds=%s)" % sorted(kinds))
+
+        # 8. P3: 注册表 + 一键拉起 + 体检 + 幂等拉起 + 停止
+        _, reg = req_json("GET", "/workers/registry")
+        assert any(w["agent_id"] == "reg_mock" for w in reg["workers"]), reg
+        _, la = req_json("POST", "/workers/launch", {"agent_id": "reg_mock"})
+        assert la["ok"] and la["pid"] > 0, la
+        launched_pid = la["pid"]
+        reg_mock_online = False
+        for _ in range(25):
+            _, wl = req_json("GET", "/workers")
+            if any(w["agent_id"] == "reg_mock" and w["status"] == "online" for w in wl["workers"]):
+                reg_mock_online = True
+                break
+            time.sleep(0.3)
+        assert reg_mock_online, "reg_mock not online after launch"
+        _, reg2 = req_json("GET", "/workers/registry")
+        entry = next(w for w in reg2["workers"] if w["agent_id"] == "reg_mock")
+        assert entry["running"] and entry["pid"] == launched_pid, entry
+        _, la2 = req_json("POST", "/workers/launch", {"agent_id": "reg_mock"})
+        assert la2["already_running"] and la2["pid"] == launched_pid, la2
+        _, st = req_json("POST", "/workers/stop", {"agent_id": "reg_mock"})
+        assert st["ok"], st
+        print("P3_REGISTRY_LAUNCH_STOP: YES (pid=%d)" % launched_pid)
+
         print("ALL TESTS PASSED")
     finally:
         if worker_proc:

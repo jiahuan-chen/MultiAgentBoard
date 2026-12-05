@@ -11,14 +11,20 @@ Worker Protocol Endpoints:
   - POST /workers/heartbeat  : Renew worker heartbeat
   - GET  /workers            : Query online/offline worker registry
   - POST /tasks/claim        : Claim an eligible task with lease
-  - POST /tasks/submit       : Submit task result under active lease
+  - POST /tasks/submit       : Submit task result under active lease (optional idempotency_key)
   - POST /tasks/renew        : Renew an active lease (unlimited, extends by task_lease_sec)
+  - POST /tasks/release      : P0 actively give back a leased task to the pool (no wait for expiry)
 
 Controller & Web Endpoints:
   - GET  /health             : Service health check
   - POST /runs               : Create a discussion run (with required_agents / min_participants)
   - GET  /runs               : List run summaries (optional ?stage= filter)
-  - GET  /runs/{run_id}      : Query run progress, task leases, absent_agents, and final archive
+  - GET  /runs/{run_id}      : Query run progress, task leases (lease_expires_at/attempts), final archive
+  - GET  /runs/{run_id}/events : P0 append-only run event log (claim/submit/review/stage/release/orphan)
+  - GET  /events             : P0 global worker-lifecycle event log (register/offline/launch/stop)
+  - GET  /workers/registry   : P3 static worker registry + running/pid/health probe
+  - POST /workers/launch     : P3 one-click spawn a registered resident worker
+  - POST /workers/stop       : P3 stop a launcher-spawned worker
   - GET  /                   : Minimal web submit page
   - GET  /runs/{run_id}/view : Minimal live progress & result page
 """
@@ -30,8 +36,10 @@ import json
 import os
 import random
 import string
+import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -130,6 +138,10 @@ class BoardRun:
     output_path: str | None = None
     supplement_done: bool = False
     supplement_answer_ids: list[str] = field(default_factory=list)
+    # P0: append-only 事件流水（只追加不修改），SSE/遥测/审计的共同数据源
+    events: list[dict[str, Any]] = field(default_factory=list)
+    # P0: submit 幂等键 → 首次响应缓存，重复提交直接回放不重复落库
+    idempotency: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class RegisterWorkerRequest(BaseModel):
@@ -152,6 +164,8 @@ class SubmitTaskRequest(BaseModel):
     task_id: str = Field(..., min_length=1)
     lease_id: str = Field(..., min_length=1)
     payload: dict[str, Any] = Field(default_factory=dict)
+    # P0: 幂等键（小票号）。同 key 重复提交回放首次结果，网络抖动可安全重试
+    idempotency_key: str | None = None
 
 
 class RenewTaskRequest(BaseModel):
@@ -159,6 +173,23 @@ class RenewTaskRequest(BaseModel):
     task_id: str = Field(..., min_length=1)
     lease_id: str = Field(..., min_length=1)
     extend_sec: float | None = Field(default=None, gt=0)
+
+
+class ReleaseTaskRequest(BaseModel):
+    """P0: 主动还书。worker 放弃已领任务，立即回池，不必等租约到期。"""
+    agent_id: str = Field(..., min_length=1)
+    task_id: str = Field(..., min_length=1)
+    lease_id: str = Field(..., min_length=1)
+
+
+class LaunchWorkerRequest(BaseModel):
+    """P3: 按静态注册表一键拉起常驻 worker。"""
+    agent_id: str = Field(..., min_length=1)
+
+
+class StopWorkerRequest(BaseModel):
+    """P3: 停止由 launcher 拉起的 worker。"""
+    agent_id: str = Field(..., min_length=1)
 
 
 class CreateRunRequest(BaseModel):
@@ -175,7 +206,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.2.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.3.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -188,6 +219,50 @@ app = FastAPI(**_app_kwargs)
 _LOCK = threading.Lock()
 _WORKERS: dict[str, WorkerInfo] = {}
 _RUNS: dict[str, BoardRun] = {}
+
+# P0: 全局 worker 生命周期事件（append-only）
+_GLOBAL_EVENTS: list[dict[str, Any]] = []
+# P3: launcher 拉起的进程表 agent_id -> Popen
+_LAUNCHED: dict[str, subprocess.Popen] = {}
+# P3: 静态 worker 注册表文件
+REGISTRY_PATH = Path(os.getenv("WORKER_REGISTRY", str(Path(__file__).parent / "workers_registry.json")))
+
+
+def _ev(run: BoardRun, kind: str, **kw: Any) -> None:
+    """P0: 向 run 追加一条只增不改的事件。"""
+    run.events.append({"ts": time.time(), "kind": kind, **kw})
+
+
+def _gev(kind: str, **kw: Any) -> None:
+    """P0: 向全局追加一条 worker 生命周期事件。"""
+    _GLOBAL_EVENTS.append({"ts": time.time(), "kind": kind, **kw})
+
+
+def _load_registry() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else data.get("workers", [])
+    except Exception:
+        return []
+
+
+def _pid_alive(pid: int) -> bool:
+    """P3: 只读探测进程是否存活（Windows OpenProcess+GetExitCodeProcess，不杀进程）。"""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = wintypes.DWORD()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +394,7 @@ def _evaluate_quorum(run: BoardRun, now: float) -> None:
             for pid in run.participants
         ]
         run.stage = "answering"
+        _ev(run, "quorum_met", participants=run.participants, merger=run.merger_id)
         return
 
     if now >= run.quorum_deadline:
@@ -326,6 +402,7 @@ def _evaluate_quorum(run: BoardRun, now: float) -> None:
             absent.append(f"在线答题人数不足({len(selected_participants)}/{run.min_participants})")
         run.absent_agents = absent
         run.stage = "failed"
+        _ev(run, "quorum_failed", absent=absent)
         run.error = (
             f"集结超时（{run.quorum_timeout_sec}s）：缺席/未就绪项 {absent}，已终止（绝不使用 mock 补位）"
         )
@@ -338,6 +415,7 @@ def _sweep_expired(now: float | None = None) -> None:
     for worker in _WORKERS.values():
         if worker.status == "online" and (ts - worker.last_heartbeat) > HEARTBEAT_TTL_SEC:
             worker.status = "offline"
+            _gev("worker_offline", agent=worker.agent_id)
 
     # 2. Release leased tasks whose lease expired OR assignee went offline,
     #    and mark pending tasks orphaned if their preferred worker went offline.
@@ -354,6 +432,8 @@ def _sweep_expired(now: float | None = None) -> None:
                 assignee_offline = assignee is None or assignee.status != "online"
                 lease_expired = task.lease_expires_at is not None and ts >= task.lease_expires_at
                 if assignee_offline or lease_expired:
+                    _ev(run, "lease_released", task=task.task_id, agent=task.assigned_to,
+                        reason="offline" if assignee_offline else "expired")
                     task.status = "pending"
                     task.assigned_to = None
                     task.lease_id = None
@@ -365,6 +445,7 @@ def _sweep_expired(now: float | None = None) -> None:
                 stale_unclaimed = (ts - task.pending_since) > ORPHAN_AFTER_SEC
                 if pref is None or pref.status != "online" or stale_unclaimed:
                     task.orphaned = True
+                    _ev(run, "orphaned", task=task.task_id, preferred=task.preferred_agent_id)
 
 
 def _reaper_loop() -> None:
@@ -509,6 +590,7 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
                 )
         run.tasks.extend(review_tasks)
         run.stage = "reviewing"
+        _ev(run, "stage", frm="answering", to="reviewing")
 
     elif run.stage == "reviewing":
         ranked = Aggregator.aggregate(run.answers, run.reviews, run.rubric)
@@ -524,6 +606,7 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
             )
         )
         run.stage = "merging"
+        _ev(run, "stage", frm="reviewing", to="merging", score_board=run.score_board)
 
     elif run.stage == "merging":
         ranked = sorted(run.score_board.items(), key=lambda kv: kv[1], reverse=True)
@@ -545,6 +628,7 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
                 for aid in authors
             )
             run.stage = "answering"
+            _ev(run, "supplement_triggered", gap=gap, confidence=conf)
         else:
             authors = list(dict.fromkeys(a.agent_id for a in run.answers))
             objection_tasks = [
@@ -559,11 +643,13 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
             ]
             run.tasks.extend(objection_tasks)
             run.stage = "objecting"
+            _ev(run, "stage", frm="merging", to="objecting")
 
     elif run.stage == "objecting":
         archive_path = _write_markdown_archive(run)
         run.output_path = str(archive_path)
         run.stage = "completed"
+        _ev(run, "archived", path=str(archive_path))
 
 
 def _serialize_run(run: BoardRun) -> dict[str, Any]:
@@ -573,6 +659,7 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
             "answer_id": a.answer_id,
             "agent_id": None if hide_authors else a.agent_id,
             "content": a.content,
+            "content_len": len(a.content),
         }
         for a in run.answers
     ]
@@ -607,6 +694,9 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
                 "target_answer_id": t.target_answer_id,
                 "attempts": t.attempts,
                 "orphaned": t.orphaned,
+                "lease_id": t.lease_id,
+                "lease_expires_at": t.lease_expires_at,
+                "pending_since": t.pending_since,
             }
             for t in run.tasks
         ],
@@ -641,6 +731,7 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
             last_heartbeat=now,
         )
         _WORKERS[worker.agent_id] = worker
+        _gev("worker_registered", agent=worker.agent_id, capabilities=caps)
         for run in _RUNS.values():
             if run.stage == "waiting_quorum":
                 _evaluate_quorum(run, now)
@@ -744,6 +835,7 @@ def claim_task(req: ClaimTaskRequest) -> dict[str, Any]:
                 task.lease_id = uuid.uuid4().hex[:12]
                 task.lease_expires_at = now + run.task_lease_sec
                 task.attempts += 1
+                _ev(run, "claimed", task=task.task_id, agent=worker.agent_id, lease=task.lease_id)
                 return {
                     "has_task": True,
                     "task_id": task.task_id,
@@ -779,6 +871,11 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
 
         if not target_run or not target_task:
             raise HTTPException(status_code=404, detail="Task not found")
+        # P0 幂等键：同 key 重复提交回放首次结果（即使任务已完成），不重复落库
+        if req.idempotency_key:
+            cached = target_run.idempotency.get(req.idempotency_key)
+            if cached is not None:
+                return cached
         if target_task.status != "leased" or target_task.assigned_to != worker.agent_id:
             raise HTTPException(status_code=409, detail="Task is not leased to this worker")
         if target_task.lease_id != req.lease_id:
@@ -839,13 +936,17 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             )
 
         target_task.status = "completed"
+        _ev(target_run, "submitted", task=target_task.task_id, agent=worker.agent_id, stage=target_task.stage)
         _advance_stage_if_ready(target_run)
-        return {
+        resp = {
             "ok": True,
             "run_id": target_run.run_id,
             "stage": target_run.stage,
             "output_path": target_run.output_path,
         }
+        if req.idempotency_key:
+            target_run.idempotency[req.idempotency_key] = resp
+        return resp
 
 
 @app.post("/tasks/renew")
@@ -877,12 +978,47 @@ def renew_task(req: RenewTaskRequest) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail="Lease already expired")
         extend = req.extend_sec if req.extend_sec is not None else target_run.task_lease_sec
         target_task.lease_expires_at = now + extend
+        _ev(target_run, "renewed", task=target_task.task_id, agent=worker.agent_id, lease_expires_at=target_task.lease_expires_at)
         return {
             "ok": True,
             "task_id": target_task.task_id,
             "lease_id": target_task.lease_id,
             "lease_expires_at": target_task.lease_expires_at,
         }
+
+
+@app.post("/tasks/release")
+def release_task(req: ReleaseTaskRequest) -> dict[str, Any]:
+    """P0 主动还书：owner 放弃已领任务立即回池，重置 orphan 计时，不必等租约到期。"""
+    now = time.time()
+    with _LOCK:
+        _sweep_expired(now)
+        worker = _WORKERS.get(req.agent_id.strip())
+        if not worker or worker.status != "online":
+            raise HTTPException(status_code=403, detail="Worker not registered or offline")
+        target_run = None
+        target_task = None
+        for run in _RUNS.values():
+            for t in run.tasks:
+                if t.task_id == req.task_id:
+                    target_run, target_task = run, t
+                    break
+            if target_task:
+                break
+        if not target_run or not target_task:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if target_task.status != "leased" or target_task.assigned_to != worker.agent_id:
+            raise HTTPException(status_code=409, detail="Task is not leased to this worker")
+        if target_task.lease_id != req.lease_id:
+            raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
+        target_task.status = "pending"
+        target_task.assigned_to = None
+        target_task.lease_id = None
+        target_task.lease_expires_at = None
+        target_task.orphaned = False
+        target_task.pending_since = now
+        _ev(target_run, "released", task=target_task.task_id, agent=worker.agent_id)
+        return {"ok": True, "task_id": target_task.task_id, "status": target_task.status}
 
 
 # ---------------------------------------------------------------------------
@@ -904,6 +1040,91 @@ def health() -> dict[str, Any]:
             "online_workers": online_workers,
             "runs_count": len(_RUNS),
         }
+
+
+@app.get("/runs/{run_id}/events")
+def run_events(run_id: str) -> dict[str, Any]:
+    """P0: run 的 append-only 事件流水（SSE/遥测/审计的数据源）。"""
+    with _LOCK:
+        run = _RUNS.get(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run_id": run_id, "count": len(run.events), "events": list(run.events)}
+
+
+@app.get("/events")
+def global_events() -> dict[str, Any]:
+    """P0: 全局 worker 生命周期事件（register/offline/launch/stop）。"""
+    with _LOCK:
+        return {"count": len(_GLOBAL_EVENTS), "events": list(_GLOBAL_EVENTS)}
+
+
+@app.get("/workers/registry")
+def worker_registry() -> dict[str, Any]:
+    """P3: 静态注册表 + 运行状态(pid/running) + health_probe 体检。"""
+    entries = _load_registry()
+    out = []
+    for e in entries:
+        aid = e.get("agent_id", "")
+        pid = None
+        running = False
+        with _LOCK:
+            p = _LAUNCHED.get(aid)
+        if p is not None:
+            pid = p.pid
+            running = p.poll() is None
+        elif e.get("pid"):
+            pid = int(e["pid"])
+            running = _pid_alive(pid)
+        health = None
+        hp = e.get("health_probe")
+        if hp:
+            try:
+                urllib.request.urlopen(hp, timeout=2)
+                health = "ok"
+            except Exception:
+                health = "fail"
+        out.append({**e, "pid": pid, "running": running, "health": health})
+    return {"count": len(out), "registry_path": str(REGISTRY_PATH), "workers": out}
+
+
+@app.post("/workers/launch")
+def launch_worker(req: LaunchWorkerRequest) -> dict[str, Any]:
+    """P3: 一键拉起注册表中的常驻 worker（已运行则幂等返回）。"""
+    entry = next((e for e in _load_registry() if e.get("agent_id") == req.agent_id), None)
+    if not entry:
+        raise HTTPException(status_code=404, detail="agent_id not in registry")
+    with _LOCK:
+        existing = _LAUNCHED.get(req.agent_id)
+        if existing is not None and existing.poll() is None:
+            return {"ok": True, "already_running": True, "pid": existing.pid}
+    cmd = entry.get("launch_cmd") or []
+    if not cmd:
+        raise HTTPException(status_code=400, detail="registry entry missing launch_cmd")
+    cwd = entry.get("cwd") or str(Path(__file__).parent)
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with _LOCK:
+        _LAUNCHED[req.agent_id] = proc
+    _gev("worker_launched", agent=req.agent_id, pid=proc.pid)
+    return {"ok": True, "pid": proc.pid, "already_running": False}
+
+
+@app.post("/workers/stop")
+def stop_worker(req: StopWorkerRequest) -> dict[str, Any]:
+    """P3: 停止 launcher 拉起的 worker（terminate→kill 兜底）。"""
+    with _LOCK:
+        proc = _LAUNCHED.get(req.agent_id)
+    if proc is None:
+        raise HTTPException(status_code=404, detail="worker not launched by launcher")
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+    with _LOCK:
+        _LAUNCHED.pop(req.agent_id, None)
+    _gev("worker_stopped", agent=req.agent_id)
+    return {"ok": True, "agent_id": req.agent_id}
 
 
 @app.post("/runs")
