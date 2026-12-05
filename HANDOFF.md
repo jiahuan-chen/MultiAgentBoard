@@ -3,6 +3,18 @@
 > 任何 agent 接手本项目，先读完本文件再动手。
 > 历次改动见 `CHANGELOG.md`；本项目已纳入 git 版本管理，`git log` 可查提交历史。
 
+## ★ Explorer「该文件没有与之关联的应用」弹窗：根因已定并已处置（2026-12-06 05:00）
+
+**一句话**：不是文件关联没补，也不是哪个 agent 在"打开"文件，而是**一个状态异常的资源管理器窗口**（标题「输出为PDF」，浏览 WPS 云盘 `D:\Cache\WPS Cloud\WPSDrive\...\WPS云盘\应用\输出为PDF`，系统接口已查不到它在哪）在每次"桌面目录树内大量文件变动"时触发 Explorer 自带的"重新导航到父文件夹"任务，去打开一个打不开的东西，于是弹框。**关掉该窗口后，同样的突发从必弹 2～3 个变为 0 个（两轮验证）。**
+
+- **触发面**（实测）：`C:\Users\Windows\Desktop\**` 下成批的创建/删除（git 提交、CDP 在项目内写浏览器 profile、任何 300 文件级突发都算）；**与文件类型无关**（已知后缀、无后缀、纯空目录都触发）；桌面顶层单个文件/文件夹不触发；D 盘任何位置突发都不触发。
+- **调用链**（栈回溯 + 微软公开符号，非推测）：
+  线程池线程 `explorerframe.dll!CheckAndReNavigateToParentTask::_RenavigateToParent` ← `CShellBrowser::_OnFSNotify → _CommonHandleFileSysChange`（某个资源管理器窗口收到文件系统变更通知）→ COM 调用 → Explorer 内常驻服务线程 `windows.storage.dll!ShellExecuteProvider::Provider → CShellExecute::ExecuteNormal` → 失败 → `_TryErrorMsgBox` 起新线程弹框。全系统当时只有 explorer.exe 自己有 RPC 客户端线程，创建时间与每个弹窗逐一对应（早 4～6 ms）。栈上无任何第三方 DLL（百度网盘/OneDrive/WPS 扩展不在链上）。
+- **已证伪的旧结论**：`Unknown` 兜底关联、按后缀补关联、`.pb` 探针关联都拦不住（目标不是按后缀查关联的文件）；"DSH 用 shell 打开 .out/.err"不成立。
+- **处置**：关闭僵尸窗口（句柄 201714）；清理残留弹窗；撤销临时 `.pb` 关联。原有按用户规则补的关联（代码类→VS Code、其余→记事本）保持不变，仍然有用。
+- **复发时怎么办**：运行 `tools\explorer_window_check.ps1`，带 `<== ZOMBIE` 标记的窗口就是元凶，加 `-CloseZombies` 关掉；`-CloseDialogs` 清残留弹窗。WPS 云盘目录下开资源管理器窗口容易复现，**在修好 WPS 云盘之前尽量别在 `WPS云盘` 里开着窗口跑会批量改文件的 agent**。彻底不受影响的办法是把本仓库移出桌面目录树（未做，属用户决策）。
+- **定罪工具**（都在 `tools\`，只读、无需提权）：`dialog_stack.ps1`（弹窗线程调用栈）、`caller_scan.ps1`（找卡在 CShellExecute 的线程）、`rpc_client_scan.ps1`（全系统找 RPC 客户端线程＝发起方）、`stack_pointers.ps1`（顺着栈上的指针捞目标字符串）、`pdb_symbols.ps1`（下载微软公开 PDB 到 `D:\downloads` 并把地址翻成函数名）、`sym_enum.ps1`、`sym_resolve.ps1`、`thread_probe.ps1`、`worker_catch.ps1`/`shell_execute_catch.ps1`（高速采样抓现行）、`burst_one.ps1`（受控突发）、`dialog_list.ps1`。
+
 ## 来源与现状
 
 - 原项目：Antigravity 工作区 `D:\Agents\Workspace\Antigravity`，会话「修复多Agent系统缺陷」（id `fec923fa-14b1-4d03-960c-b408829852bf`）。

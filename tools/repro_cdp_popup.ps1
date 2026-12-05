@@ -24,7 +24,7 @@ public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
 '@
 
 function Get-DialogCount {
-    $n = 0
+    $script:n = 0
     $cb = [R.W+EnumWindowsProc]{ param($h,$l)
         $c = New-Object System.Text.StringBuilder 256; [void][R.W]::GetClassName($h,$c,256)
         if($c.ToString() -eq '#32770'){
@@ -33,7 +33,7 @@ function Get-DialogCount {
         }
         return $true }
     [void][R.W]::EnumWindows($cb,[IntPtr]::Zero)
-    return $n
+    return $script:n
 }
 
 $root = Split-Path -Parent $PSScriptRoot

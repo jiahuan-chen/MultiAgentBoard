@@ -2,7 +2,22 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-06 05:00 — 弹窗根因定罪：僵尸资源管理器窗口触发"重新导航"，已处置
+
+**结论**：弹窗 = 某个状态异常的资源管理器窗口（「输出为PDF」，WPS 云盘目录，shell 查不到其位置）在桌面目录树内批量文件变动时触发 `explorerframe.dll!CheckAndReNavigateToParentTask::_RenavigateToParent`，经 `windows.storage.dll!ShellExecuteProvider::Provider → CShellExecute::ExecuteNormal` 打开失败后 `_TryErrorMsgBox` 弹框。关闭该窗口后，同一突发探针两轮均为 0 弹窗。详见 HANDOFF 顶部「★」一节。
+
+**更正上一条记录**：上一条把原因写成"DSH 打开自己产出的 .out/.err"——不成立；文件关联补全本身没错，但与弹窗无因果关系。
+
+- 新增判定探针：`tools\burst_one.ps1`（单目录突发+弹窗/日志计数）、`tools\shnotify_probe.ps1`（纯通知不弹，排除"刷新级别"假设）、`tools\probe_ext_assoc.ps1`（给探针后缀绑真关联，证明不按后缀查）、`tools\desktop_tree_types.ps1`（桌面目录树后缀清点）。
+- 新增定罪工具：`tools\dialog_stack.ps1`、`tools\caller_scan.ps1`、`tools\rpc_client_scan.ps1`、`tools\stack_pointers.ps1`、`tools\thread_probe.ps1`、`tools\worker_catch.ps1`、`tools\shell_execute_catch.ps1`、`tools\sym_resolve.ps1`、`tools\sym_enum.ps1`、`tools\pdb_symbols.ps1`（微软公开 PDB → `D:\downloads`，不建子文件夹）。
+- 新增运维脚本：`tools\explorer_window_check.ps1`（列出/关闭僵尸窗口、清理残留弹窗）。
+- 修 `tools\repro_cdp_popup.ps1` 计数器作用域 bug（弹窗计数恒 0）。
+- 未提交的一批工具（`dialog_list.ps1`、`burst_probe.ps1`、`assoc_health.ps1`、`desktop_items_assoc.ps1`）随本次一并入库。
+- 临时注册表项（`HKCU\Software\Classes\.pb`、`DoubaoProbe.File`）已撤销；`Unknown` 兜底未启用。
+
 ## 2026-12-06 凌晨 — 补齐文件关联 + Explorer「无关联」弹窗现场抓捕工具
+
+> （本条的"原因"判断已被 05:00 那条更正，保留原文作为过程记录。）
 
 **现场定位**（豆包，只读监听抓到）：屏幕上两个「Explorer.EXE 该文件没有与之关联的应用」弹窗，对话框线程创建于 **01:29:36** 与 **02:04:59**；后者与 `D:\Agents\Workspace\DSH\work\board\.cdpdebug\chrome.err` 的写入同秒，且 `.out/.err` 在本机**无任何关联**——DSH 调试 CDP 时打开自己产出的 `.out/.err` 即弹。弹窗与权限/提权无关；单纯生成文件不会弹，必须有进程执行"打开"动作（脚本里查不到，属对话型 agent 的一次性 shell 命令）。
 
