@@ -6,19 +6,28 @@ The controller NEVER invokes any LLM or spawns mock fillers.
 It handles worker registration, heartbeats, quorum checks, task leases,
 blind review isolation, score aggregation, and Markdown archiving to Obsidian.
 
+v0.4.0 任务生命周期（解决 Worker “假在线”）：
+  pending（待领取）→ awaiting_ack（已领取，等 ACK）→ running（执行中）→ completed（已提交）
+  另有 blocked（重试耗尽仍无响应）/ dropped（降级剔除）。
+  注册与心跳只证明“连接在”，不再等于“能接题”；ACK + 执行超时由 supervisor 盯着。
+
 Worker Protocol Endpoints:
   - POST /workers/register   : Register agent_id, role, capabilities
   - POST /workers/heartbeat  : Renew worker heartbeat
-  - GET  /workers            : Query online/offline worker registry
-  - POST /tasks/claim        : Claim an eligible task with lease
-  - POST /tasks/submit       : Submit task result under active lease (optional idempotency_key)
-  - POST /tasks/renew        : Renew an active lease (unlimited, extends by task_lease_sec)
+  - GET  /workers            : Query online/offline + ready/quarantined worker registry
+  - POST /tasks/claim        : Claim an eligible task with lease (status -> awaiting_ack)
+  - POST /tasks/ack          : v0.4 ACK 领取（status -> running，进入执行计时）
+  - POST /tasks/submit       : Submit task result (awaiting_ack 提交视作隐式 ACK)
+  - POST /tasks/renew        : Renew an active lease / ACK 截止时间
   - POST /tasks/release      : P0 actively give back a leased task to the pool (no wait for expiry)
 
 Controller & Web Endpoints:
-  - GET  /health             : Service health check
+  - GET  /health             : Service health check (含 blocked/paused/quarantine 计数)
   - POST /runs               : Create a discussion run (with required_agents / min_participants)
   - GET  /runs               : List run summaries (optional ?stage= filter)
+  - POST /runs/{run_id}/resume : v0.4 恢复被阻塞暂停的 run
+  - GET  /notifications      : v0.4 阻塞通知（网页红点 / 声音 / 桌面通知同源）
+  - POST /notifications/{id}/ack : v0.4 标记通知已读
   - GET  /runs/{run_id}      : Query run progress, task leases (lease_expires_at/attempts), final archive
   - GET  /runs/{run_id}/events : P0 append-only run event log (claim/submit/review/stage/release/orphan)
   - GET  /events             : P0 global worker-lifecycle event log (register/offline/launch/stop)
@@ -31,6 +40,7 @@ Controller & Web Endpoints:
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import os
@@ -62,6 +72,20 @@ ORPHAN_AFTER_SEC = float(os.getenv("ORPHAN_AFTER_SEC", "30.0"))
 SUPPLEMENT_GAP_THRESHOLD = float(os.getenv("SUPPLEMENT_GAP_THRESHOLD", "0.5"))
 SUPPLEMENT_CONF_THRESHOLD = float(os.getenv("SUPPLEMENT_CONF_THRESHOLD", "0.80"))
 
+# v0.4 任务生命周期与监督器（解决“假在线”）
+ACK_TIMEOUT_SEC = float(os.getenv("ACK_TIMEOUT_SEC", "30.0"))  # 下发后等 ACK 的秒数
+EXEC_TIMEOUT_BY_STAGE = {  # 执行阶段超时按任务复杂度分档（秒）
+    "answering": float(os.getenv("EXEC_TIMEOUT_ANSWERING", "900.0")),
+    "reviewing": float(os.getenv("EXEC_TIMEOUT_REVIEWING", "600.0")),
+    "merging": float(os.getenv("EXEC_TIMEOUT_MERGING", "600.0")),
+    "objecting": float(os.getenv("EXEC_TIMEOUT_OBJECTING", "300.0")),
+}
+MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "2"))  # 最多重试 2 次（共 3 次领取机会）
+# 连续失败几次隔离：默认 = 重试次数 + 1，保证单 Worker 也能把任务走到 blocked 再被隔离
+QUARANTINE_FAIL_THRESHOLD = int(os.getenv("QUARANTINE_FAIL_THRESHOLD", str(MAX_TASK_RETRIES + 1)))
+QUARANTINE_SEC = float(os.getenv("QUARANTINE_SEC", "300.0"))  # 隔离时长
+DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1") != "0"  # 桌面通知开关
+
 
 # ---------------------------------------------------------------------------
 # Data Models
@@ -75,6 +99,15 @@ class WorkerInfo:
     status: Literal["online", "offline"] = "online"
     registered_at: float = field(default_factory=time.time)
     last_heartbeat: float = field(default_factory=time.time)
+    # v0.4 执行形态：常驻桥（可无人值守） vs 需人工接管（只能在对话回合里干活）
+    execution_mode: Literal["resident_bridge", "human_in_loop"] = "resident_bridge"
+    bridge_url: str | None = None
+    # v0.4 “假在线”治理：心跳只证明连接在，ACK/提交才证明能干活
+    last_ack_at: float | None = None
+    last_task_at: float | None = None  # 最近一次成功提交
+    fail_streak: int = 0  # 连续 ACK/执行超时次数
+    quarantined_until: float | None = None
+    last_stall_reason: str | None = None
 
 
 @dataclass
@@ -86,14 +119,19 @@ class TaskItem:
     preferred_agent_id: str | None = None
     target_answer_id: str | None = None
     excluded_agent_id: str | None = None  # author agent_id (never review own answer)
-    status: Literal["pending", "leased", "completed"] = "pending"
+    # v0.4 生命周期：pending -> awaiting_ack -> running -> completed（或 blocked / dropped）
+    status: Literal["pending", "awaiting_ack", "running", "completed", "blocked", "dropped"] = "pending"
     assigned_to: str | None = None
     lease_id: str | None = None
     lease_expires_at: float | None = None
+    ack_deadline: float | None = None
+    running_since: float | None = None
     attempts: int = 0
     orphaned: bool = False
     pending_since: float = field(default_factory=time.time)
     supplement: bool = False
+    blocked_at: float | None = None
+    blocked_reason: str | None = None
 
 
 @dataclass
@@ -120,6 +158,7 @@ class BoardRun:
         "reviewing",
         "merging",
         "objecting",
+        "paused",
         "completed",
         "failed",
     ] = "waiting_quorum"
@@ -138,6 +177,11 @@ class BoardRun:
     output_path: str | None = None
     supplement_done: bool = False
     supplement_answer_ids: list[str] = field(default_factory=list)
+    # v0.4 阻塞/降级留痕
+    paused_reason: str | None = None
+    paused_stage: str | None = None
+    paused_at: float | None = None
+    degraded_agents: list[str] = field(default_factory=list)
     # P0: append-only 事件流水（只追加不修改），SSE/遥测/审计的共同数据源
     events: list[dict[str, Any]] = field(default_factory=list)
     # P0: submit 幂等键 → 首次响应缓存，重复提交直接回放不重复落库
@@ -148,6 +192,9 @@ class RegisterWorkerRequest(BaseModel):
     agent_id: str = Field(..., min_length=1)
     role: str = Field(..., min_length=1)
     capabilities: list[str] = Field(default_factory=lambda: ["answer", "review", "objection"])
+    # v0.4 执行形态：resident_bridge=可无人值守；human_in_loop=只能人工接管（超时立刻通知）
+    execution_mode: Literal["resident_bridge", "human_in_loop"] | None = None
+    bridge_url: str | None = None
 
 
 class HeartbeatRequest(BaseModel):
@@ -157,6 +204,13 @@ class HeartbeatRequest(BaseModel):
 class ClaimTaskRequest(BaseModel):
     agent_id: str = Field(..., min_length=1)
     run_id: str | None = None
+    # v0.4 长轮询：最多阻塞 wait_sec 秒等任务（常驻桥用长轮询替代 1s 短轮询）
+    wait_sec: float = Field(default=0.0, ge=0, le=60)
+
+
+class SetModeRequest(BaseModel):
+    execution_mode: Literal["resident_bridge", "human_in_loop"]
+    bridge_url: str | None = None
 
 
 class SubmitTaskRequest(BaseModel):
@@ -173,6 +227,13 @@ class RenewTaskRequest(BaseModel):
     task_id: str = Field(..., min_length=1)
     lease_id: str = Field(..., min_length=1)
     extend_sec: float | None = Field(default=None, gt=0)
+
+
+class AckTaskRequest(BaseModel):
+    """v0.4 领取确认：claim 只代表“拿到题”，ACK 才代表“开始干”。"""
+    agent_id: str = Field(..., min_length=1)
+    task_id: str = Field(..., min_length=1)
+    lease_id: str = Field(..., min_length=1)
 
 
 class ReleaseTaskRequest(BaseModel):
@@ -206,7 +267,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.3.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -224,6 +285,8 @@ _RUNS: dict[str, BoardRun] = {}
 _GLOBAL_EVENTS: list[dict[str, Any]] = []
 # P3: launcher 拉起的进程表 agent_id -> Popen
 _LAUNCHED: dict[str, subprocess.Popen] = {}
+# v0.4 阻塞通知队列（网页红点 / 声音 / 桌面通知同源，只追加）
+_NOTIFICATIONS: list[dict[str, Any]] = []
 # P3: 静态 worker 注册表文件
 REGISTRY_PATH = Path(os.getenv("WORKER_REGISTRY", str(Path(__file__).parent / "workers_registry.json")))
 
@@ -263,6 +326,231 @@ def _pid_alive(pid: int) -> bool:
         return bool(ok) and code.value == 259  # STILL_ACTIVE
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# v0.4 可用性 / 监督器 / 通知
+# ---------------------------------------------------------------------------
+
+def _exec_timeout(stage: str) -> float:
+    return EXEC_TIMEOUT_BY_STAGE.get(stage, 600.0)
+
+
+def _find_task(task_id: str) -> tuple[BoardRun | None, TaskItem | None]:
+    for run in _RUNS.values():
+        for t in run.tasks:
+            if t.task_id == task_id:
+                return run, t
+    return None, None
+
+
+def _worker_available(w: WorkerInfo | None, now: float | None = None) -> bool:
+    """心跳只证明连接在；还要在线且未被隔离，才允许派活。"""
+    ts = now if now is not None else time.time()
+    if w is None or w.status != "online":
+        return False
+    if w.quarantined_until is not None and ts < w.quarantined_until:
+        return False
+    return True
+
+
+def _quarantine(worker: WorkerInfo, now: float, reason: str) -> None:
+    worker.quarantined_until = now + QUARANTINE_SEC
+    worker.last_stall_reason = reason
+    _gev(
+        "worker_quarantined",
+        agent=worker.agent_id,
+        until=worker.quarantined_until,
+        reason=reason,
+        fail_streak=worker.fail_streak,
+    )
+
+
+def _desktop_notify(title: str, message: str) -> str:
+    """v0.4 桌面通知 + 系统提示音（best-effort，失败不影响主流程）。"""
+    if not DESKTOP_NOTIFY:
+        return "disabled"
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONHAND)
+    except Exception:
+        pass
+    ps = r"""
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$texts = $tpl.GetElementsByTagName('text')
+$texts.Item(0).AppendChild($tpl.CreateTextNode($env:MAB_NOTIFY_TITLE)) | Out-Null
+$texts.Item(1).AppendChild($tpl.CreateTextNode($env:MAB_NOTIFY_BODY)) | Out-Null
+$toast = [Windows.UI.Notifications.ToastNotification]::new($tpl)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('MultiAgentBoard').Show($toast)
+"""
+    try:
+        env = dict(os.environ)
+        env["MAB_NOTIFY_TITLE"] = title
+        env["MAB_NOTIFY_BODY"] = message
+        encoded = base64.b64encode(ps.encode("utf-16-le")).decode()
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            env=env,
+            timeout=8,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return "toast"
+    except Exception:
+        return "beep-only"
+
+
+def _notify_blocked(
+    run: BoardRun, task: TaskItem, agent: str, retries: int, reason: str, needs_human: bool = False
+) -> dict[str, Any]:
+    """v0.4 阻塞通知：网页红点/声音/桌面通知同源，明确写清谁、卡哪步、重试几次。"""
+    if needs_human:
+        message = f"{agent} 需人工接管：卡在 {task.stage}（{reason}），已停止自动重排"
+    else:
+        message = f"{agent} 卡在 {task.stage}（已重试 {retries} 次，原因 {reason}）"
+    rec: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:8],
+        "ts": time.time(),
+        "kind": "blocked",
+        "run_id": run.run_id,
+        "task_id": task.task_id,
+        "agent_id": agent,
+        "stage": task.stage,
+        "retries": retries,
+        "reason": reason,
+        "needs_human": needs_human,
+        "action": "takeover" if needs_human else "retry_exhausted",
+        "message": message,
+        "acked": False,
+        "desktop": None,
+    }
+    _NOTIFICATIONS.append(rec)
+    _ev(run, "blocked_notified", task=task.task_id, agent=agent, stage=task.stage, retries=retries, reason=reason)
+    if DESKTOP_NOTIFY:
+        def _bg() -> None:
+            try:
+                rec["desktop"] = _desktop_notify("MultiAgentBoard 阻塞", rec["message"])
+            except Exception:
+                rec["desktop"] = "failed"
+
+        threading.Thread(target=_bg, daemon=True).start()
+    return rec
+
+
+def _pause_run(run: BoardRun, reason: str, now: float) -> None:
+    if run.stage in ("paused", "completed", "failed"):
+        return
+    run.paused_stage = run.stage
+    run.stage = "paused"
+    run.paused_reason = reason
+    run.paused_at = now
+    _ev(run, "run_paused", reason=reason, paused_stage=run.paused_stage)
+
+
+def _drop_agent(run: BoardRun, agent: str, now: float) -> int:
+    """v0.4 降级：把不可用成员从本 run 剔除，未完成任务标 dropped，不再阻塞阶段推进。"""
+    if agent not in run.degraded_agents:
+        run.degraded_agents.append(agent)
+    run.participants = [a for a in run.participants if a != agent]
+    dropped = 0
+    for t in run.tasks:
+        if t.status == "completed":
+            continue
+        if t.assigned_to == agent or t.preferred_agent_id == agent:
+            t.status = "dropped"
+            t.blocked_reason = "agent_blocked"
+            t.assigned_to = None
+            t.lease_id = None
+            t.lease_expires_at = None
+            t.ack_deadline = None
+            t.running_since = None
+            dropped += 1
+    _ev(run, "agent_dropped", agent=agent, dropped_tasks=dropped)
+    return dropped
+
+
+def _apply_blocked_policy(run: BoardRun, task: TaskItem, agent: str | None, now: float) -> None:
+    """必到成员 → 暂停；非必到成员 → 达到最低人数后降级继续，否则暂停。"""
+    if not agent or agent in run.degraded_agents:
+        return
+    required = agent in run.required_agents or agent == run.merger_id
+    retries = max(0, task.attempts - 1)
+    if required:
+        _pause_run(run, f"必到成员 {agent} 卡在 {task.stage}（已重试 {retries} 次，{task.blocked_reason}）", now)
+        return
+    remaining = [a for a in run.participants if a != agent and _worker_available(_WORKERS.get(a), now)]
+    _drop_agent(run, agent, now)
+    if len(remaining) >= run.min_participants:
+        _ev(run, "degraded_continue", agent=agent, remaining=remaining, min=run.min_participants)
+        _advance_stage_if_ready(run)
+    else:
+        _pause_run(
+            run,
+            f"非必到成员 {agent} 卡在 {task.stage}，剩余 {len(remaining)} 人 < 最低 {run.min_participants} 人",
+            now,
+        )
+
+
+def _handle_stall(run: BoardRun, task: TaskItem, now: float, reason: str) -> None:
+    """ACK/执行超时统一处理：记失败 → 重试（≤MAX_TASK_RETRIES）→ 阻塞 + 通知 + 策略。"""
+    agent = task.assigned_to
+    w = _WORKERS.get(agent or "")
+    # 「需人工接管」型 Agent：不重试、不隔离，超时立刻通知人来接
+    needs_human = bool(w is not None and w.execution_mode == "human_in_loop")
+    if w is not None:
+        w.fail_streak += 1
+        w.last_stall_reason = reason
+        if not needs_human and w.fail_streak >= QUARANTINE_FAIL_THRESHOLD:
+            _quarantine(w, now, reason)
+    _ev(run, "task_stalled", task=task.task_id, agent=agent, stage=task.stage, reason=reason, attempts=task.attempts)
+
+    retries_allowed = 0 if needs_human else MAX_TASK_RETRIES
+    if task.attempts <= retries_allowed:
+        task.status = "pending"
+        task.assigned_to = None
+        task.lease_id = None
+        task.lease_expires_at = None
+        task.ack_deadline = None
+        task.running_since = None
+        task.orphaned = True
+        task.pending_since = now
+        _ev(run, "retry_scheduled", task=task.task_id, agent=agent, retry=task.attempts, reason=reason)
+        return
+
+    task.status = "blocked"
+    task.blocked_at = now
+    task.blocked_reason = "needs_human" if needs_human else reason
+    task.assigned_to = None
+    task.lease_id = None
+    task.lease_expires_at = None
+    task.ack_deadline = None
+    task.running_since = None
+    _ev(run, "task_blocked", task=task.task_id, agent=agent, stage=task.stage,
+        reason=task.blocked_reason, retries=max(0, task.attempts - 1), needs_human=needs_human)
+    _notify_blocked(run, task, agent or "unknown", max(0, task.attempts - 1), task.blocked_reason, needs_human=needs_human)
+    _apply_blocked_policy(run, task, agent, now)
+
+
+def _supervise(now: float) -> None:
+    """v0.4 监督器：ACK 超时 / 执行超时 / 掉线 / 被隔离，一律进入统一 stall 处理。"""
+    for run in _RUNS.values():
+        if run.stage in ("waiting_quorum", "paused", "completed", "failed"):
+            continue
+        for task in run.tasks:
+            if task.status not in ("awaiting_ack", "running"):
+                continue
+            w = _WORKERS.get(task.assigned_to or "")
+            unavailable = not _worker_available(w, now)
+            if task.status == "awaiting_ack":
+                if unavailable or (task.ack_deadline is not None and now >= task.ack_deadline):
+                    _handle_stall(run, task, now, "offline" if unavailable else "ack_timeout")
+            else:  # running
+                if unavailable or (task.lease_expires_at is not None and now >= task.lease_expires_at):
+                    _handle_stall(run, task, now, "offline" if unavailable else "exec_timeout")
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +628,7 @@ def _evaluate_quorum(run: BoardRun, now: float) -> None:
         return
 
     online_workers = {
-        wid: w for wid, w in _WORKERS.items() if w.status == "online"
+        wid: w for wid, w in _WORKERS.items() if _worker_available(w, now)
     }
     absent: list[str] = []
 
@@ -417,35 +705,28 @@ def _sweep_expired(now: float | None = None) -> None:
             worker.status = "offline"
             _gev("worker_offline", agent=worker.agent_id)
 
-    # 2. Release leased tasks whose lease expired OR assignee went offline,
-    #    and mark pending tasks orphaned if their preferred worker went offline.
+    # 2. v0.4 监督器：ACK 超时 / 执行超时 / 掉线 / 隔离 → 重试或阻塞
+    _supervise(ts)
+
+    # 3. 释放/孤儿化：pending 优先任务超时未领取即孤儿化（任何有能力的 Worker 可接）
     for run in _RUNS.values():
         if run.stage == "waiting_quorum":
             _evaluate_quorum(run, ts)
             continue
-        if run.stage in ("completed", "failed"):
+        if run.stage in ("completed", "failed", "paused"):
             continue
 
         for task in run.tasks:
-            if task.status == "leased":
-                assignee = _WORKERS.get(task.assigned_to or "")
-                assignee_offline = assignee is None or assignee.status != "online"
-                lease_expired = task.lease_expires_at is not None and ts >= task.lease_expires_at
-                if assignee_offline or lease_expired:
-                    _ev(run, "lease_released", task=task.task_id, agent=task.assigned_to,
-                        reason="offline" if assignee_offline else "expired")
-                    task.status = "pending"
-                    task.assigned_to = None
-                    task.lease_id = None
-                    task.lease_expires_at = None
-                    task.orphaned = True
-                    task.pending_since = ts
-            elif task.status == "pending" and task.preferred_agent_id and not task.orphaned:
+            if task.status == "pending" and task.preferred_agent_id and not task.orphaned:
                 pref = _WORKERS.get(task.preferred_agent_id)
                 stale_unclaimed = (ts - task.pending_since) > ORPHAN_AFTER_SEC
-                if pref is None or pref.status != "online" or stale_unclaimed:
+                if pref is None or not _worker_available(pref, ts) or stale_unclaimed:
                     task.orphaned = True
                     _ev(run, "orphaned", task=task.task_id, preferred=task.preferred_agent_id)
+                    # 「需人工接管」型 Agent 的任务长时间没人领 → 立刻通知人，而不是干等
+                    if pref is not None and pref.execution_mode == "human_in_loop":
+                        if not any(n.get("task_id") == task.task_id and n.get("needs_human") for n in _NOTIFICATIONS):
+                            _notify_blocked(run, task, pref.agent_id, 0, "unclaimed_needs_human", needs_human=True)
 
 
 def _reaper_loop() -> None:
@@ -460,6 +741,9 @@ threading.Thread(target=_reaper_loop, daemon=True).start()
 
 def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bool:
     if task.status != "pending" or task.stage != run.stage:
+        return False
+    # v0.4：被隔离（连续失败）的 Worker 不再参与派活，避免拖住整轮
+    if not _worker_available(worker):
         return False
     if task.capability not in worker.capabilities:
         return False
@@ -477,7 +761,7 @@ def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bo
         else:
             already_answered = any(a.agent_id == worker.agent_id for a in run.answers)
         already_leased = any(
-            t.stage == "answering" and t.status == "leased" and t.assigned_to == worker.agent_id
+            t.stage == "answering" and t.status in ("awaiting_ack", "running") and t.assigned_to == worker.agent_id
             for t in run.tasks
         )
         return not already_answered and not already_leased
@@ -491,7 +775,7 @@ def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bo
         )
         already_leased = any(
             t.stage == "reviewing"
-            and t.status == "leased"
+            and t.status in ("awaiting_ack", "running")
             and t.assigned_to == worker.agent_id
             and t.target_answer_id == task.target_answer_id
             for t in run.tasks
@@ -504,7 +788,7 @@ def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bo
     if task.stage == "objecting":
         already_checked = any(o.agent_id == worker.agent_id for o in run.objections)
         already_leased = any(
-            t.stage == "objecting" and t.status == "leased" and t.assigned_to == worker.agent_id
+            t.stage == "objecting" and t.status in ("awaiting_ack", "running") and t.assigned_to == worker.agent_id
             for t in run.tasks
         )
         return not already_checked and not already_leased
@@ -555,12 +839,19 @@ def _build_task_payload(run: BoardRun, task: TaskItem) -> dict[str, Any]:
 
 def _advance_stage_if_ready(run: BoardRun) -> None:
     stage_tasks = [t for t in run.tasks if t.stage == run.stage]
-    if not stage_tasks or any(t.status != "completed" for t in stage_tasks):
+    # v0.4：dropped（降级剔除）不再阻塞阶段推进；但整阶段零完成视为不可继续
+    if not stage_tasks or any(t.status not in ("completed", "dropped") for t in stage_tasks):
+        return
+    if not any(t.status == "completed" for t in stage_tasks):
+        _pause_run(run, f"{run.stage} 阶段无任何完成的任务（全员阻塞/降级）", time.time())
         return
 
     if run.stage == "answering":
         review_tasks: list[TaskItem] = []
-        authors = list(dict.fromkeys(a.agent_id for a in run.answers))
+        authors = [
+            aid for aid in dict.fromkeys(a.agent_id for a in run.answers)
+            if aid not in run.degraded_agents
+        ]
         if run.supplement_done:
             # 补轮：只匿名化新增答案，编号接续原有字母，原有编号保持稳定
             new_answers = [a for a in run.answers if a.answer_id in run.supplement_answer_ids]
@@ -630,7 +921,10 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
             run.stage = "answering"
             _ev(run, "supplement_triggered", gap=gap, confidence=conf)
         else:
-            authors = list(dict.fromkeys(a.agent_id for a in run.answers))
+            authors = [
+                aid for aid in dict.fromkeys(a.agent_id for a in run.answers)
+                if aid not in run.degraded_agents
+            ]
             objection_tasks = [
                 TaskItem(
                     task_id=uuid.uuid4().hex[:10],
@@ -663,8 +957,22 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         }
         for a in run.answers
     ]
-    current_tasks = [t for t in run.tasks if t.stage == run.stage]
+    current_stage = run.paused_stage if run.stage == "paused" and run.paused_stage else run.stage
+    current_tasks = [t for t in run.tasks if t.stage == current_stage]
     done_count = sum(1 for t in current_tasks if t.status == "completed")
+    blocked_view = [
+        {
+            "task_id": t.task_id,
+            "stage": t.stage,
+            "status": t.status,
+            "agent_id": t.preferred_agent_id if t.status != "blocked" else (t.assigned_to or t.preferred_agent_id),
+            "blocked_reason": t.blocked_reason,
+            "blocked_at": t.blocked_at,
+            "retries": max(0, t.attempts - 1),
+        }
+        for t in run.tasks
+        if t.status in ("blocked", "dropped")
+    ]
     return {
         "run_id": run.run_id,
         "question": run.question,
@@ -677,12 +985,17 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "absent_agents": run.absent_agents,
         "error": run.error,
         "created_at": run.created_at,
+        "paused_reason": run.paused_reason,
+        "paused_stage": run.paused_stage,
+        "degraded_agents": run.degraded_agents,
+        "blocked_tasks": blocked_view,
         "progress": {
             "current_stage_tasks": f"{done_count}/{len(current_tasks)}",
             "answers": len(run.answers),
             "reviews": len(run.reviews),
             "merged": run.final is not None,
             "objections": len(run.objections),
+            "blocked": len(blocked_view),
         },
         "tasks": [
             {
@@ -693,10 +1006,15 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
                 "assigned_to": t.assigned_to,
                 "target_answer_id": t.target_answer_id,
                 "attempts": t.attempts,
+                "retries": max(0, t.attempts - 1),
                 "orphaned": t.orphaned,
                 "lease_id": t.lease_id,
                 "lease_expires_at": t.lease_expires_at,
+                "ack_deadline": t.ack_deadline,
+                "running_since": t.running_since,
                 "pending_since": t.pending_since,
+                "blocked_at": t.blocked_at,
+                "blocked_reason": t.blocked_reason,
             }
             for t in run.tasks
         ],
@@ -722,6 +1040,9 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
     with _LOCK:
         _sweep_expired(now)
         caps = list(dict.fromkeys(c.strip() for c in req.capabilities if c.strip()))
+        existing = _WORKERS.get(req.agent_id.strip())
+        mode = req.execution_mode or (existing.execution_mode if existing else "resident_bridge")
+        bridge_url = req.bridge_url if req.bridge_url is not None else (existing.bridge_url if existing else None)
         worker = WorkerInfo(
             agent_id=req.agent_id.strip(),
             role=req.role.strip(),
@@ -729,9 +1050,11 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
             status="online",
             registered_at=now,
             last_heartbeat=now,
+            execution_mode=mode,
+            bridge_url=bridge_url,
         )
         _WORKERS[worker.agent_id] = worker
-        _gev("worker_registered", agent=worker.agent_id, capabilities=caps)
+        _gev("worker_registered", agent=worker.agent_id, capabilities=caps, execution_mode=mode)
         for run in _RUNS.values():
             if run.stage == "waiting_quorum":
                 _evaluate_quorum(run, now)
@@ -756,6 +1079,20 @@ def worker_heartbeat(req: HeartbeatRequest) -> dict[str, Any]:
         return {"ok": True, "agent_id": worker.agent_id, "status": worker.status}
 
 
+@app.post("/workers/{agent_id}/mode")
+def set_worker_mode(agent_id: str, req: SetModeRequest) -> dict[str, Any]:
+    """v0.4 标注执行形态：resident_bridge=可无人值守；human_in_loop=需人工接管。"""
+    with _LOCK:
+        w = _WORKERS.get(agent_id)
+        if not w:
+            raise HTTPException(status_code=404, detail="Worker not registered")
+        w.execution_mode = req.execution_mode
+        if req.bridge_url is not None:
+            w.bridge_url = req.bridge_url
+        _gev("worker_mode_changed", agent=agent_id, execution_mode=req.execution_mode, bridge_url=w.bridge_url)
+        return {"ok": True, "agent_id": agent_id, "execution_mode": w.execution_mode, "bridge_url": w.bridge_url}
+
+
 @app.get("/workers")
 def list_workers() -> dict[str, Any]:
     now = time.time()
@@ -767,15 +1104,29 @@ def list_workers() -> dict[str, Any]:
                 "role": w.role,
                 "capabilities": w.capabilities,
                 "status": w.status,
+                "ready": _worker_available(w, now),
+                "quarantined_until": w.quarantined_until,
+                "fail_streak": w.fail_streak,
+                "last_ack_at": w.last_ack_at,
+                "last_task_at": w.last_task_at,
+                "last_stall_reason": w.last_stall_reason,
+                "execution_mode": w.execution_mode,
+                "bridge_url": w.bridge_url,
+                "unattended": w.execution_mode == "resident_bridge",
                 "seconds_since_heartbeat": round(now - w.last_heartbeat, 2),
             }
             for w in _WORKERS.values()
         ]
         online_count = sum(1 for w in _WORKERS.values() if w.status == "online")
+        ready_count = sum(1 for w in _WORKERS.values() if _worker_available(w, now))
+        quarantined = [w.agent_id for w in _WORKERS.values() if w.quarantined_until and now < w.quarantined_until]
         return {
             "online_count": online_count,
+            "ready_count": ready_count,
+            "quarantined": quarantined,
             "total_count": len(items),
             "heartbeat_ttl_sec": HEARTBEAT_TTL_SEC,
+            "ack_timeout_sec": ACK_TIMEOUT_SEC,
             "workers": items,
         }
 
@@ -803,23 +1154,33 @@ def list_runs(stage: str | None = None) -> dict[str, Any]:
                     "current_stage_tasks": f"{done}/{len(cur)}",
                     "supplement_done": r.supplement_done,
                     "output_path": r.output_path,
+                    "paused_reason": r.paused_reason,
+                    "degraded_agents": r.degraded_agents,
+                    "blocked_tasks": sum(1 for t in r.tasks if t.status == "blocked"),
                 }
             )
         return {"count": len(items), "runs": items}
 
 
-@app.post("/tasks/claim")
-def claim_task(req: ClaimTaskRequest) -> dict[str, Any]:
+def _claim_once(agent_id: str, run_id: str | None) -> dict[str, Any]:
     now = time.time()
     with _LOCK:
         _sweep_expired(now)
-        worker = _WORKERS.get(req.agent_id.strip())
+        worker = _WORKERS.get(agent_id.strip())
         if not worker or worker.status != "online":
             raise HTTPException(status_code=403, detail="Worker must be registered and online")
+        if not _worker_available(worker, now):
+            # v0.4：连续超时的 Worker 已被隔离，不再派活
+            return {
+                "has_task": False,
+                "reason": "quarantined",
+                "quarantined_until": worker.quarantined_until,
+                "fail_streak": worker.fail_streak,
+            }
 
-        runs = [_RUNS[req.run_id]] if req.run_id and req.run_id in _RUNS else list(_RUNS.values())
+        runs = [_RUNS[run_id]] if run_id and run_id in _RUNS else list(_RUNS.values())
         for run in runs:
-            if run.stage in ("waiting_quorum", "completed", "failed"):
+            if run.stage in ("waiting_quorum", "completed", "failed", "paused"):
                 continue
 
             # Prefer tasks specifically assigned to this worker first, then orphaned/reassigned tasks
@@ -830,23 +1191,78 @@ def claim_task(req: ClaimTaskRequest) -> dict[str, Any]:
             for task in ordered_tasks:
                 if not _is_worker_eligible(run, task, worker):
                     continue
-                task.status = "leased"
+                # v0.4：claim 只到 awaiting_ack，必须 ACK 才进入 running（假在线在这里被拦住）
+                task.status = "awaiting_ack"
                 task.assigned_to = worker.agent_id
                 task.lease_id = uuid.uuid4().hex[:12]
-                task.lease_expires_at = now + run.task_lease_sec
+                task.ack_deadline = now + ACK_TIMEOUT_SEC
+                task.lease_expires_at = task.ack_deadline
+                task.running_since = None
                 task.attempts += 1
-                _ev(run, "claimed", task=task.task_id, agent=worker.agent_id, lease=task.lease_id)
+                _ev(run, "claimed", task=task.task_id, agent=worker.agent_id, lease=task.lease_id,
+                    ack_deadline=task.ack_deadline)
                 return {
                     "has_task": True,
                     "task_id": task.task_id,
                     "lease_id": task.lease_id,
                     "run_id": run.run_id,
                     "stage": task.stage,
+                    "status": task.status,
+                    "ack_deadline": task.ack_deadline,
+                    "ack_timeout_sec": ACK_TIMEOUT_SEC,
+                    "exec_timeout_sec": _exec_timeout(task.stage),
                     "lease_expires_at": task.lease_expires_at,
+                    "attempts": task.attempts,
                     "payload": _build_task_payload(run, task),
                 }
 
         return {"has_task": False}
+
+
+@app.post("/tasks/claim")
+def claim_task(req: ClaimTaskRequest) -> dict[str, Any]:
+    """v0.4 支持长轮询：wait_sec>0 时最多阻塞这么久等任务（常驻桥用长轮询替代短轮询）。"""
+    deadline = time.time() + min(req.wait_sec, 60.0)
+    while True:
+        res = _claim_once(req.agent_id, req.run_id)
+        if res.get("has_task") or time.time() >= deadline:
+            return res
+        time.sleep(0.5)
+
+
+@app.post("/tasks/ack")
+def ack_task(req: AckTaskRequest) -> dict[str, Any]:
+    """v0.4 领取确认：ACK 才把任务推进到 running，并开始执行计时。"""
+    now = time.time()
+    with _LOCK:
+        _sweep_expired(now)
+        worker = _WORKERS.get(req.agent_id.strip())
+        if not worker or worker.status != "online":
+            raise HTTPException(status_code=403, detail="Worker not registered or offline")
+        target_run, target_task = _find_task(req.task_id)
+        if not target_run or not target_task:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if target_task.status != "awaiting_ack" or target_task.assigned_to != worker.agent_id:
+            raise HTTPException(status_code=409, detail=f"Task not awaiting ack (status={target_task.status})")
+        if target_task.lease_id != req.lease_id:
+            raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
+        if target_task.ack_deadline is not None and now >= target_task.ack_deadline:
+            raise HTTPException(status_code=409, detail="Ack deadline passed")
+        target_task.status = "running"
+        target_task.running_since = now
+        target_task.lease_expires_at = now + _exec_timeout(target_task.stage)
+        worker.last_ack_at = now
+        worker.fail_streak = 0
+        _ev(target_run, "acked", task=target_task.task_id, agent=worker.agent_id,
+            lease_expires_at=target_task.lease_expires_at)
+        return {
+            "ok": True,
+            "task_id": target_task.task_id,
+            "status": target_task.status,
+            "running_since": target_task.running_since,
+            "exec_timeout_sec": _exec_timeout(target_task.stage),
+            "lease_expires_at": target_task.lease_expires_at,
+        }
 
 
 @app.post("/tasks/submit")
@@ -876,12 +1292,16 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             cached = target_run.idempotency.get(req.idempotency_key)
             if cached is not None:
                 return cached
-        if target_task.status != "leased" or target_task.assigned_to != worker.agent_id:
-            raise HTTPException(status_code=409, detail="Task is not leased to this worker")
+        if target_task.status not in ("awaiting_ack", "running") or target_task.assigned_to != worker.agent_id:
+            raise HTTPException(status_code=409, detail="Task is not claimed by this worker")
         if target_task.lease_id != req.lease_id:
             raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
         if target_task.stage != target_run.stage:
             raise HTTPException(status_code=409, detail="Run stage already moved")
+        # v0.4：awaiting_ack 阶段直接交卷 = 隐式 ACK，避免快客户端被状态机卡住
+        if target_task.status == "awaiting_ack":
+            target_task.running_since = now
+            _ev(target_run, "acked_implicit", task=target_task.task_id, agent=worker.agent_id)
 
         if target_task.stage == "answering":
             content = str(req.payload.get("content", "")).strip()
@@ -936,6 +1356,8 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             )
 
         target_task.status = "completed"
+        worker.last_task_at = now
+        worker.fail_streak = 0
         _ev(target_run, "submitted", task=target_task.task_id, agent=worker.agent_id, stage=target_task.stage)
         _advance_stage_if_ready(target_run)
         resp = {
@@ -970,19 +1392,36 @@ def renew_task(req: RenewTaskRequest) -> dict[str, Any]:
                 break
         if not target_run or not target_task:
             raise HTTPException(status_code=404, detail="Task not found")
-        if target_task.status != "leased" or target_task.assigned_to != worker.agent_id:
-            raise HTTPException(status_code=409, detail="Task is not leased to this worker")
+        if target_task.status not in ("awaiting_ack", "running") or target_task.assigned_to != worker.agent_id:
+            raise HTTPException(status_code=409, detail="Task is not claimed by this worker")
         if target_task.lease_id != req.lease_id:
             raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
+        if target_task.status == "awaiting_ack":
+            if target_task.ack_deadline is not None and now >= target_task.ack_deadline:
+                raise HTTPException(status_code=409, detail="Ack deadline already passed")
+            extend = req.extend_sec if req.extend_sec is not None else ACK_TIMEOUT_SEC
+            target_task.ack_deadline = now + extend
+            target_task.lease_expires_at = target_task.ack_deadline
+            _ev(target_run, "renewed", task=target_task.task_id, agent=worker.agent_id,
+                phase="awaiting_ack", ack_deadline=target_task.ack_deadline)
+            return {
+                "ok": True,
+                "task_id": target_task.task_id,
+                "lease_id": target_task.lease_id,
+                "status": target_task.status,
+                "ack_deadline": target_task.ack_deadline,
+                "lease_expires_at": target_task.lease_expires_at,
+            }
         if target_task.lease_expires_at is not None and now >= target_task.lease_expires_at:
             raise HTTPException(status_code=409, detail="Lease already expired")
-        extend = req.extend_sec if req.extend_sec is not None else target_run.task_lease_sec
+        extend = req.extend_sec if req.extend_sec is not None else _exec_timeout(target_task.stage)
         target_task.lease_expires_at = now + extend
         _ev(target_run, "renewed", task=target_task.task_id, agent=worker.agent_id, lease_expires_at=target_task.lease_expires_at)
         return {
             "ok": True,
             "task_id": target_task.task_id,
             "lease_id": target_task.lease_id,
+            "status": target_task.status,
             "lease_expires_at": target_task.lease_expires_at,
         }
 
@@ -1007,14 +1446,16 @@ def release_task(req: ReleaseTaskRequest) -> dict[str, Any]:
                 break
         if not target_run or not target_task:
             raise HTTPException(status_code=404, detail="Task not found")
-        if target_task.status != "leased" or target_task.assigned_to != worker.agent_id:
-            raise HTTPException(status_code=409, detail="Task is not leased to this worker")
+        if target_task.status not in ("awaiting_ack", "running") or target_task.assigned_to != worker.agent_id:
+            raise HTTPException(status_code=409, detail="Task is not claimed by this worker")
         if target_task.lease_id != req.lease_id:
             raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
         target_task.status = "pending"
         target_task.assigned_to = None
         target_task.lease_id = None
         target_task.lease_expires_at = None
+        target_task.ack_deadline = None
+        target_task.running_since = None
         target_task.orphaned = False
         target_task.pending_since = now
         _ev(target_run, "released", task=target_task.task_id, agent=worker.agent_id)
@@ -1031,14 +1472,24 @@ def health() -> dict[str, Any]:
     with _LOCK:
         _sweep_expired(now)
         online_workers = [w.agent_id for w in _WORKERS.values() if w.status == "online"]
+        ready_workers = [w.agent_id for w in _WORKERS.values() if _worker_available(w, now)]
+        blocked = sum(1 for r in _RUNS.values() for t in r.tasks if t.status == "blocked")
+        paused = sum(1 for r in _RUNS.values() if r.stage == "paused")
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
+            "version": "0.4.0",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
             "online_workers": online_workers,
+            "ready_workers": ready_workers,
             "runs_count": len(_RUNS),
+            "blocked_tasks": blocked,
+            "paused_runs": paused,
+            "notifications_unacked": sum(1 for n in _NOTIFICATIONS if not n.get("acked")),
+            "ack_timeout_sec": ACK_TIMEOUT_SEC,
+            "max_task_retries": MAX_TASK_RETRIES,
         }
 
 
@@ -1127,6 +1578,68 @@ def stop_worker(req: StopWorkerRequest) -> dict[str, Any]:
     return {"ok": True, "agent_id": req.agent_id}
 
 
+@app.get("/notifications")
+def list_notifications(since: float | None = None, unacked_only: bool = False) -> dict[str, Any]:
+    """v0.4 阻塞通知：网页红点 / 声音 / 桌面通知同源。"""
+    with _LOCK:
+        items = [n for n in _NOTIFICATIONS if since is None or n.get("ts", 0) > since]
+        if unacked_only:
+            items = [n for n in items if not n.get("acked")]
+        return {
+            "count": len(items),
+            "unacked": sum(1 for n in _NOTIFICATIONS if not n.get("acked")),
+            "items": items,
+        }
+
+
+@app.post("/notifications/{notification_id}/ack")
+def ack_notification(notification_id: str) -> dict[str, Any]:
+    with _LOCK:
+        for n in _NOTIFICATIONS:
+            if n["id"] == notification_id:
+                n["acked"] = True
+                return {"ok": True, "id": notification_id}
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+
+@app.post("/runs/{run_id}/resume")
+def resume_run(run_id: str) -> dict[str, Any]:
+    """v0.4 人工恢复被阻塞暂停的 run：重置 blocked 任务、解除相关成员隔离。"""
+    now = time.time()
+    with _LOCK:
+        run = _RUNS.get(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if run.stage != "paused":
+            raise HTTPException(status_code=409, detail=f"Run is not paused (stage={run.stage})")
+        resumed_stage = run.paused_stage
+        for t in run.tasks:
+            if t.status == "blocked":
+                t.status = "pending"
+                t.attempts = 0
+                t.blocked_at = None
+                t.blocked_reason = None
+                t.assigned_to = None
+                t.lease_id = None
+                t.lease_expires_at = None
+                t.ack_deadline = None
+                t.running_since = None
+                t.orphaned = True
+                t.pending_since = now
+        for aid in {t.preferred_agent_id for t in run.tasks if t.preferred_agent_id}:
+            w = _WORKERS.get(aid or "")
+            if w is not None:
+                w.quarantined_until = None
+                w.fail_streak = 0
+        run.stage = resumed_stage or "answering"
+        run.paused_reason = None
+        run.paused_stage = None
+        run.paused_at = None
+        _ev(run, "run_resumed", stage=run.stage)
+        _advance_stage_if_ready(run)
+        return {"ok": True, "run_id": run_id, "stage": run.stage}
+
+
 @app.post("/runs")
 def create_run(req: CreateRunRequest) -> dict[str, Any]:
     now = time.time()
@@ -1184,12 +1697,16 @@ def submit_page() -> str:
     .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
     button { margin-top: 18px; padding: 10px 20px; font-size: 15px; cursor: pointer; background: #2563eb; color: #fff; border: 0; border-radius: 6px; }
     .box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; margin-top: 12px; font-size: 13px; }
+    .notif { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #dc2626; margin-right: 6px; }
     .online { color: #15803d; font-weight: 600; }
     .offline { color: #991b1b; }
+    .quarantined { color: #b45309; font-weight: 600; }
   </style>
 </head>
 <body>
   <h2>多 Agent 任务队列控制器（仅主动 Worker 参与）</h2>
+  <div id="notif" class="notif" style="display:none"></div>
   <p style="color:#666;font-size:13px;">控制器不调用模型、绝不用 mock 补位；归档目录：<code>""" + str(INBOX_DIR) + """</code></p>
   <div class="box">
     <b>当前登记 Worker 名单：</b>
@@ -1226,11 +1743,37 @@ def submit_page() -> str:
         return;
       }
       el.innerHTML = d.workers.map(w =>
-        `<span class="${w.status === 'online' ? 'online' : 'offline'}">[${w.status}] ${w.agent_id} (${w.role}: ${w.capabilities.join(',')})</span>`
+        `<span class="${w.status === 'online' ? (w.ready ? 'online' : 'quarantined') : 'offline'}">[${w.status}${w.ready ? '' : (w.quarantined_until ? '/隔离中' : '/不可用')}] ${w.agent_id}${w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'} (${w.role}: ${w.capabilities.join(',')})${w.fail_streak ? ' 失败' + w.fail_streak : ''}</span>`
       ).join(' | ');
     }
     loadWorkers();
     setInterval(loadWorkers, 2500);
+
+    let lastNotifId = null;
+    function beep() {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = 'sine'; o.frequency.value = 880; g.gain.value = 0.08;
+        o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.35);
+      } catch (e) {}
+    }
+    async function loadNotifications() {
+      try {
+        const res = await fetch('/notifications?unacked_only=true');
+        const d = await res.json();
+        const el = document.getElementById('notif');
+        if (!d.items.length) { el.style.display = 'none'; return; }
+        el.style.display = 'block';
+        el.innerHTML = `<b><span class="dot"></span>${d.items.length} 条 Worker 阻塞</b><br/>` + d.items.map(n =>
+          `${n.agent_id} 卡在 ${n.stage}${n.needs_human ? ' · 需人工接管' : ''}，已重试 ${n.retries} 次（${n.reason}）`).join('<br/>');
+        const newest = d.items[d.items.length - 1];
+        if (newest.id !== lastNotifId) { lastNotifId = newest.id; beep(); }
+      } catch (e) {}
+    }
+    loadNotifications();
+    setInterval(loadNotifications, 2000);
 
     async function submitRun() {
       const btn = document.getElementById('submitBtn');
@@ -1279,17 +1822,38 @@ def result_page(run_id: str) -> str:
   <div id="app">正在加载...</div>
   <script>
     const runId = {json.dumps(run_id)};
+    let lastSig = '';
+    function beep() {{
+      try {{
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = 'sine'; o.frequency.value = 660; g.gain.value = 0.09;
+        o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.5);
+      }} catch (e) {{}}
+    }}
+    async function resumeRun() {{
+      await fetch('/runs/' + runId + '/resume', {{method: 'POST'}});
+      poll();
+    }}
     async function poll() {{
       const res = await fetch('/runs/' + runId);
       if (!res.ok) {{ document.getElementById('app').textContent = '未找到该任务'; return; }}
       const d = await res.json();
       const badge = document.getElementById('stage');
       badge.textContent = d.stage;
-      if (d.stage === 'failed') badge.classList.add('err');
+      if (d.stage === 'failed' || d.stage === 'paused') badge.classList.add('err');
       let html = `<div class="card"><b>问题：</b>${{d.question}}<br/><b>参与者：</b>${{(d.participants || []).join(', ') || '等待集结'}} | <b>Merger：</b>${{d.merger_id || '-'}}<br/><b>当前阶段进度：</b>${{d.progress.current_stage_tasks}}`;
       if (d.error) html += `<br/><b style="color:#991b1b">失败原因：</b>${{d.error}}<br/><b>缺席列表：</b>${{(d.absent_agents || []).join(', ')}}`;
       if (d.output_path) html += `<br/><b>Obsidian 归档路径：</b><code>${{d.output_path}}</code>`;
       html += `</div>`;
+      if (d.stage === 'paused') {{
+        html += `<div class="card err"><b>已暂停：</b>${{d.paused_reason || ''}}<br/><button onclick="resumeRun()">恢复 run</button></div>`;
+      }}
+      if (d.blocked_tasks && d.blocked_tasks.length) {{
+        html += `<div class="card err"><b>阻塞任务（红点提醒）</b>` + d.blocked_tasks.map(t =>
+          `<div>${{t.agent_id || '-'}} 卡在 ${{t.stage}}${{t.blocked_reason === 'needs_human' ? ' · 需人工接管' : ''}}，已重试 ${{t.retries}} 次（${{t.blocked_reason || ''}}）</div>`).join('') + `</div>`;
+      }}
       if (d.final) {{
         html += `<div class="card"><h3>终审成稿（置信度: ${{d.final.confidence}}）</h3><pre>${{d.final.final_answer}}</pre><b>Top2:</b> ${{d.top2_answer_ids.join(', ')}}<br/><b>未决问题:</b> ${{(d.final.unresolved || []).join('；') || '无'}}</div>`;
       }}
@@ -1306,6 +1870,8 @@ def result_page(run_id: str) -> str:
         html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}<pre>${{a.content}}</pre></div>`).join('') + `</div>`;
       }}
       document.getElementById('app').innerHTML = html;
+      const sig = d.stage + ':' + (d.blocked_tasks || []).length + ':' + (d.paused_reason || '');
+      if (sig !== lastSig && (d.stage === 'paused' || (d.blocked_tasks || []).length)) {{ lastSig = sig; beep(); }}
       if (d.stage !== 'completed' && d.stage !== 'failed') setTimeout(poll, 1000);
     }}
     poll();

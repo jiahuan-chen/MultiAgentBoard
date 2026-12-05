@@ -2,6 +2,57 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 傍晚 — v0.4.0 任务生命周期 + 监督器 + 阻塞告警（解决 Worker「假在线」）
+
+**背景**：注册/心跳只能证明“连接在”，不能证明“此时能接题”。旧状态机只有 `pending/leased/completed`，claim 之后没有任何“是否真的开始干”的信号，于是出现两种坏情况：① 常驻桥 claim 后等人工答案，租约到期反复重领（attempts 涨到 4–9，占住宿主位）；② 对话型 Agent 被派活后没人叫醒，任务静默挂死，整场 run 永远不归档。
+
+### 任务生命周期（breaking：状态枚举变化）
+
+`pending（待领取）→ awaiting_ack（已领取，等 ACK）→ running（执行中）→ completed（已提交）`，另有 `blocked`（重试耗尽/需人工接管）与 `dropped`（降级剔除）。
+
+- `POST /tasks/claim` 现在把任务置为 `awaiting_ack`，返回 `status/ack_deadline/ack_timeout_sec/exec_timeout_sec/attempts`；默认 30s 内不 ACK 即视为假在线。
+- 新增 `POST /tasks/ack`：ACK 后置 `running`，进入按阶段分档的执行超时（答题 900s / 评审 600s / 合并 600s / 异议 300s，可用环境变量覆盖）。
+- `POST /tasks/submit` 在 `awaiting_ack` 阶段直接交卷按“隐式 ACK”处理（快 Worker 不受状态机影响）。
+
+### 监督器（每秒随 reaper 跑）
+
+- ACK 超时、执行超时、掉线、被隔离，统一进 `_handle_stall`：记录失败 → 重试（默认最多 2 次，共 3 次领取机会）→ 仍无响应标 `blocked`。
+- **必到成员**（`required_agents` 或 merger）阻塞 → run 置 `paused`，记录 `paused_reason/paused_stage`；`POST /runs/{id}/resume` 人工恢复（重置 blocked 任务与相关成员隔离）。
+- **非必到成员**阻塞 → 若剩余可用人数 ≥ `min_participants` 则 `dropped` 降级继续，否则同样暂停。
+- 连续失败达到阈值（默认 = 重试次数+1 = 3）的 Worker 进入隔离（`QUARANTINE_SEC` 默认 300s），claim 返回 `reason=quarantined`，不再派活，恢复后自动可用。
+
+### 执行形态（常驻 vs 需人工接管）
+
+- `POST /workers/register` 新增 `execution_mode`（`resident_bridge` | `human_in_loop`）与 `bridge_url`；新增 `POST /workers/{agent_id}/mode` 供人工改标注。
+- `human_in_loop` 的 Agent：**不重试、不隔离**，首个 ACK/执行超时即标 `blocked`（`blocked_reason=needs_human`）并通知“需人工接管”；其任务若 30s 没人领（`ORPHAN_AFTER_SEC`）也会立刻发一条 `needs_human` 通知，而不是干等。
+- `GET /workers` 返回 `execution_mode/bridge_url/unattended/ready/fail_streak/quarantined_until`。
+
+### 告警（桌面通知 + 网页红点 + 声音）
+
+- 新增 `GET /notifications`（可 `since=/unacked_only=`）与 `POST /notifications/{id}/ack`，记录 `agent_id/stage/retries/reason/needs_human/action/message`。
+- 阻塞时服务端播放系统提示音并尝试 Windows Toast（PowerShell WinRT，`DESKTOP_NOTIFY=0` 可关）；`/` 与 `/runs/{id}/view` 显示红点/红色横幅、明确写出“哪个 Agent、卡在哪一步、重试几次”，并用 WebAudio 蜂鸣；run 详情页提供「恢复 run」按钮。
+
+### 长轮询
+
+- `POST /tasks/claim` 支持 `wait_sec`（≤60）：常驻桥可用长轮询替代 1s 短轮询，减少空转请求。
+
+### 客户端适配
+
+- `agent_worker.py`：claim 后立即 `POST /tasks/ack`。
+- `examples/doubao_worker_bridge.py`：claim 后立即 ACK；超时 release 逻辑保留。
+- 旧客户端不 ACK 也能靠“提交即隐式 ACK”工作，但一旦卡住会在 30s 后被判假在线并重试/阻塞——这是有意为之。
+
+### 验证
+
+`tests/test_multi_agent.py` 全过（新增 `V04_ACK_LIFECYCLE` / `V04_BLOCKED_AND_PAUSED` / `V04_NOTIFICATION` / `V04_QUARANTINE` / `V04_RESUME` / `V04_HUMAN_TAKEOVER` / `V04_LONG_POLL`）。测试通过环境变量把 ACK 超时压到 1.5s、执行超时压到 3s，临时 inbox 仍只落 `.test_tmp/`。版本 0.3.0 → 0.4.0。
+
+### 剩余
+
+- SSE（直接推 events + notifications）；富前端（租约倒计时/事件流/颜色分级）；
+- 落库持久化（`_RUNS` 仍内存态）、token 预算、可选主持人；
+- P2 worker 控制面（bridge_url 之上做 pause/resume/force_heartbeat/offline/reclaim + 回执签名）。
+
+
 ## 2026-12-05 傍晚 — 桥接防空转唤醒改进（豆包）
 
 **背景**：人在环桥接领任务后若会话未及时作答，租约到期→自动重领→再唤醒，形成空转循环（run ac509c7c 曾循环 7 次唤醒）。

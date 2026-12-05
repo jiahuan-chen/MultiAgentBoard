@@ -233,6 +233,15 @@ class ActiveWorkerRunner:
             task_payload = claimed["payload"]
             print(f"[{self.agent.agent_id}] claimed task={task_id} run={run_id} stage={stage}")
 
+            # v0.4 ACK：领到题先确认“开始干”，否则 30s 无 ACK 会被监督器判为假在线
+            try:
+                _post_json(
+                    f"{self.server_url}/tasks/ack",
+                    {"agent_id": self.agent.agent_id, "task_id": task_id, "lease_id": lease_id},
+                )
+            except Exception as exc:
+                print(f"[{self.agent.agent_id}] ack failed: {exc}")
+
             try:
                 if self.use_mock:
                     result_payload = _mock_response(stage, task_payload, self.agent.agent_id)

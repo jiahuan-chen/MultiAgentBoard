@@ -66,9 +66,28 @@
 
 **剩余（下一轮）**：P1 SSE（只推 events）+ 富前端（租约倒计时/能力池）；P2 控制面（仅脚本型 + 鉴权 + 回执审计）；落库持久化 / token 预算 / 可选主持人。
 
+## v0.4.0（2026-12-05 傍晚，DSH）：治“假在线”
+
+**问题**：注册/心跳只证明“连接在”，不证明“能接题”。claim 之后没有“是否真的开始干”的信号，导致两种静默挂死：常驻桥 claim 后等人工答案、租约到期反复重领（attempts 涨到 4–9）；对话型 Agent 被派活后没人叫醒，任务永远 pending，run 不归档。
+
+**做法（已实现，跑过回归）**：
+1. 状态机 `pending → awaiting_ack → running → completed`（另有 `blocked`/`dropped`）；`/tasks/claim` 只到 `awaiting_ack`，新增 `/tasks/ack` 才进 `running` 并开始按阶段计时。
+2. 监督器每秒扫：ACK 超时（默认 30s）、执行超时（答题 900 / 评审 600 / 合并 600 / 异议 300，可配）、掉线、隔离 → 统一 `_handle_stall`：重试 ≤2 次 → `blocked`。
+3. 策略：必到成员（`required_agents` 或 merger）阻塞 → run `paused` + `/runs/{id}/resume`；非必到成员阻塞 → 剩余人数 ≥ `min_participants` 则 `dropped` 降级继续，否则暂停。
+4. 隔离：连续失败达阈值（默认 3）→ `QUARANTINE_SEC`（300s）内不派活，claim 返回 `reason=quarantined`。
+5. 告警：`/notifications`（红点/声音/桌面 Toast 同源）+ 页面红色横幅 + 明确写“哪个 Agent、卡哪步、重试几次”。
+6. 执行形态：`execution_mode=resident_bridge|human_in_loop`。**human_in_loop 不重试、不隔离**，首个超时即标 `blocked(needs_human)` 并通知“需人工接管”；其任务 30s 没人领也立刻通知，而不是干等。
+7. 长轮询：`/tasks/claim` 支持 `wait_sec`，常驻桥不必 1s 短轮询。
+
+**这一层能解决什么、不能解决什么**：能把卡点从“静默挂死”变成“可定位（谁/哪步/几次）、可恢复（resume/降级/隔离）”；但**不能把对话型 Agent 变成可无人值守的 Worker**——它没有入站通道，后台唤醒不保证响应。真正无人值守仍需给它一个常驻桥：长轮询任务 + 调用该 Agent 已有的 MCP / CLI / 工具入口；没有这种入口的，只能标 `human_in_loop`，靠通知让人来接。
+
+**验证**：`tests/test_multi_agent.py` 全过，新增 ACK 生命周期、阻塞+必到暂停、通知、隔离、resume、需人工接管、长轮询 7 个用例。
+
+**下一步**：P1 SSE（events + notifications 推送）→ P2 控制面（在 `bridge_url` 之上做 pause/resume/force_heartbeat/offline/reclaim，带 token 与回执签名）→ 持久化。
+
 ## 本次验证
 
-`tests/test_multi_agent.py` 全过：quorum、租约重分配、续期延长、过期拒绝、盲评隔离、**补轮触发与最多1轮**、**孤儿化接手**、**run 列表过滤**、mock 端到端归档。下午增 **P0（release/幂等/lease 序列化/events）与 P3（注册表/launch/stop）** 用例，全过。临时产物全部落在项目内 `.test_tmp/` 并自动清理，不出文件夹。
+`tests/test_multi_agent.py` 全过：quorum、租约重分配、续期延长、过期拒绝、盲评隔离、**补轮触发与最多1轮**、**孤儿化接手**、**run 列表过滤**、mock 端到端归档。下午增 **P0（release/幂等/lease 序列化/events）与 P3（注册表/launch/stop）** 用例，全过。v0.4 增 **ACK 生命周期 / 阻塞+必到暂停 / 通知 / 隔离 / resume / 需人工接管 / 长轮询** 用例，全过。临时产物全部落在项目内 `.test_tmp/` 并自动清理，不出文件夹。
 
 ## 知识库规矩
 

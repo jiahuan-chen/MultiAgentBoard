@@ -79,7 +79,13 @@ def main() -> None:
     inbox = tmp_root / f"inbox_{uuid.uuid4().hex[:8]}"
     inbox.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
-    env["HEARTBEAT_TTL_SEC"] = "6.0"
+    env["HEARTBEAT_TTL_SEC"] = "30.0"
+    env["ACK_TIMEOUT_SEC"] = "1.5"          # v0.4 加速 ACK 超时
+    env["EXEC_TIMEOUT_ANSWERING"] = "3.0"   # v0.4 加速执行超时
+    env["EXEC_TIMEOUT_REVIEWING"] = "3.0"
+    env["EXEC_TIMEOUT_MERGING"] = "3.0"
+    env["EXEC_TIMEOUT_OBJECTING"] = "3.0"
+    env["DESKTOP_NOTIFY"] = "0"             # 测试不弹桌面通知
     env["BOARD_PORT"] = str(PORT)
     env["OBSIDIAN_INBOX_DIR"] = str(inbox)
     env["ORPHAN_AFTER_SEC"] = "2.0"  # 加速孤儿化测试
@@ -243,6 +249,96 @@ def main() -> None:
         assert all(r["stage"] == "completed" for r in completed["runs"])
         assert {sid, oid}.issubset({r["run_id"] for r in completed["runs"]})
         print("RUNS_LIST_AND_FILTER: YES (total=%d, completed=%d)" % (allruns["count"], completed["count"]))
+
+        # 5.5 v0.4：ACK 生命周期 / 超时重试 / 阻塞通知 / 必到暂停 / 恢复 / 隔离
+        for aid in ("v1", "v2"):
+            register(aid, ["answer", "review", "objection"])
+        register("vm", ["merge"])
+        _, vrun = req_json("POST", "/runs", {
+            "question": "v0.4 ack / supervisor / blocked test",
+            "required_agents": ["v1", "v2"], "min_participants": 2,
+            "merger_id": "vm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        vid = vrun["run_id"]
+        _, vc = req_json("POST", "/tasks/claim", {"agent_id": "v1", "run_id": vid})
+        assert vc["has_task"] and vc["status"] == "awaiting_ack", vc
+        _, vack = req_json("POST", "/tasks/ack", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"]})
+        assert vack["ok"] and vack["status"] == "running", vack
+        _, vsub = req_json("POST", "/tasks/submit", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"], "payload": {"content": "v1 answer"}})
+        assert vsub["ok"], vsub
+        print("V04_ACK_LIFECYCLE: YES (awaiting_ack -> running -> completed)")
+
+        # v2 连超 3 次（exec + ack + ack）→ blocked；v2 是必到成员 → run 暂停
+        _, c2 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert c2["has_task"], c2
+        req_json("POST", "/tasks/ack", {"agent_id": "v2", "task_id": c2["task_id"], "lease_id": c2["lease_id"]})
+        time.sleep(4.5)  # 执行超时
+        _, c3 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert c3["has_task"] and c3["attempts"] == 2, c3
+        time.sleep(3.0)  # ACK 超时 → 重试 #2
+        _, c4 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert c4["has_task"] and c4["attempts"] == 3, c4
+        time.sleep(3.0)  # ACK 超时 → 重试耗尽 → blocked
+        _, vr = req_json("GET", f"/runs/{vid}")
+        blocked = [t for t in vr["tasks"] if t["status"] == "blocked"]
+        assert blocked, vr
+        assert vr["stage"] == "paused", vr
+        assert "v2" in (vr["paused_reason"] or ""), vr
+        print("V04_BLOCKED_AND_PAUSED:", vr["progress"], "|", vr["paused_reason"])
+
+        _, ntf = req_json("GET", "/notifications?unacked_only=true")
+        assert ntf["unacked"] >= 1, ntf
+        n0 = ntf["items"][-1]
+        assert n0["agent_id"] == "v2" and n0["stage"] == "answering" and n0["retries"] == 2, ntf
+        print("V04_NOTIFICATION:", n0["message"])
+
+        _, wl = req_json("GET", "/workers")
+        v2w = next(w for w in wl["workers"] if w["agent_id"] == "v2")
+        assert v2w["ready"] is False and v2w["quarantined_until"], v2w
+        _, qc = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert qc.get("reason") == "quarantined", qc
+        print("V04_QUARANTINE: YES (fail_streak=%s)" % v2w["fail_streak"])
+
+        # 恢复：blocked 任务重置可重试，隔离解除
+        _, rs = req_json("POST", f"/runs/{vid}/resume")
+        assert rs["ok"] and rs["stage"] == "answering", rs
+        _, vres = req_json("GET", f"/runs/{vid}")
+        assert not [t for t in vres["tasks"] if t["status"] == "blocked"], vres
+        _, wl2 = req_json("GET", "/workers")
+        v2b = next(w for w in wl2["workers"] if w["agent_id"] == "v2")
+        assert v2b["ready"] is True, v2b
+        print("V04_RESUME: YES")
+
+        # 5.6 v0.4「需人工接管」模式：超时不重试，直接 blocked + needs_human 通知；长轮询
+        register("h1", ["answer", "review", "objection"])
+        req_json("POST", "/workers/h1/mode", {"execution_mode": "human_in_loop"})
+        register("h2", ["answer", "review", "objection"])
+        register("hm", ["merge"])
+        _, hrun = req_json("POST", "/runs", {
+            "question": "human-in-loop takeover test",
+            "required_agents": ["h1", "h2"], "min_participants": 2,
+            "merger_id": "hm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        hid = hrun["run_id"]
+        _, hc = req_json("POST", "/tasks/claim", {"agent_id": "h1", "run_id": hid})
+        assert hc["has_task"] and hc["status"] == "awaiting_ack", hc
+        time.sleep(2.8)  # ACK 超时（1.5s）→ 不重试，直接 blocked + needs_human
+        _, hr = req_json("GET", f"/runs/{hid}")
+        hb = [t for t in hr["tasks"] if t["status"] == "blocked" and t["preferred_agent_id"] == "h1"]
+        assert hb and hb[0]["blocked_reason"] == "needs_human", hr
+        assert hr["stage"] == "paused", hr
+        _, hn = req_json("GET", "/notifications?unacked_only=true")
+        hn0 = next(n for n in hn["items"] if n["agent_id"] == "h1")
+        assert hn0["needs_human"] is True and hn0["action"] == "takeover", hn0
+        print("V04_HUMAN_TAKEOVER:", hn0["message"])
+
+        # 长轮询：merge 能力探针无任务时应阻塞 ~1.2s 再返回
+        register("lp_probe", ["merge"])
+        t0 = time.time()
+        _, lp = req_json("POST", "/tasks/claim", {"agent_id": "lp_probe", "wait_sec": 1.2})
+        waited = time.time() - t0
+        assert lp.get("has_task") is False and waited >= 1.0, (waited, lp)
+        print("V04_LONG_POLL: YES (waited %.1fs)" % waited)
 
         # 6. 端到端：mock Worker 仅用于协议联调，控制器本身不产生 mock
         worker_proc = subprocess.Popen(

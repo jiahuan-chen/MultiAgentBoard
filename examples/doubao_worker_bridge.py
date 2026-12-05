@@ -157,6 +157,12 @@ class Bridge:
             deadline = min(lease_deadline, time.time() + self.release_after)
             self.log(f"claimed task={task_id} run={claimed.get('run_id')} stage={stage} lease={lease_id} deadline_in={deadline - time.time():.0f}s; waiting for doubao answer")
 
+            # v0.4 ACK：立刻确认“开始干”，把任务从 awaiting_ack 推进到 running
+            try:
+                post(f"{self.base}/tasks/ack", {"agent_id": self.agent_id, "task_id": task_id, "lease_id": lease_id})
+            except Exception as exc:
+                self.log(f"ack failed (task may be requeued): {exc}")
+
             try:
                 payload = self.wait_answer(task_id, deadline)
                 if payload is None:
