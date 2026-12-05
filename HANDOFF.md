@@ -35,7 +35,9 @@
 
 **最可能、但尚未证实的解释**：那个窗口是通过“入口”定位的；WPS 整体重启的全量初始化把入口重写成了无法解析的状态（旧入口 `…20` 现在就处于这种状态）；入口坏了，窗口就失忆。要坐实必须真实经历一次“WPS 整体重启 + 输出为PDF”，需要用户在场，不宜由 agent 擅自重启 WPS。
 
-**哨兵（已在后台运行，非自启动）**：`tools\explorer_zombie_guard.ps1`，配 `start_zombie_guard.ps1` / `stop_zombie_guard.ps1`。每 5 秒巡检并写 `logs\zombie_guard.log`：新出现的 `wps / wpscloudsvr / explorer` 进程及命令行（`PROC` 行）、5 个 WPS 相关注册表项被改写（`REG` 行）、WPS 云盘目录内窗口的开/关（`CLOUDWIN` 行）；窗口一旦失忆立即记 `ZOMBIE` 行并关闭（`-NoClose` 可改为只观察）；顺带关闭残留的 `Explorer.EXE` 无关联弹窗（`-NoDialogClose` 关闭此行为）。稳态开销约 1.5% 单核、184 MB。启动用的是当前 PowerShell 的可执行文件；若启动失败改用 `powershell.exe -File tools\explorer_zombie_guard.ps1`（脚本按 5.1 兼容编写、纯 ASCII）。
+**哨兵（脚本保留在库里，当前未运行、未安排自启动——用户明确不要常驻）**：`tools\explorer_zombie_guard.ps1`，配 `start_zombie_guard.ps1` / `stop_zombie_guard.ps1`。每 5 秒巡检并写 `logs\zombie_guard.log`：新出现的 `wps / wpscloudsvr / explorer` 进程及命令行（`PROC` 行）、5 个 WPS 相关注册表项被改写（`REG` 行）、WPS 云盘目录内窗口的开/关（`CLOUDWIN` 行）；窗口一旦失忆立即记 `ZOMBIE` 行并关闭（`-NoClose` 可改为只观察）；顺带关闭残留的 `Explorer.EXE` 无关联弹窗（`-NoDialogClose` 关闭此行为）。稳态开销约 1.5% 单核、184 MB。启动用的是当前 PowerShell 的可执行文件；若启动失败改用 `powershell.exe -File tools\explorer_zombie_guard.ps1`（脚本按 5.1 兼容编写、纯 ASCII）。
+
+**真实运行一次的结果（12-06 05:27–05:28，用户本人操作）**：用户从任务栏打开 WPS（`/prometheus /fromksolaunch /from=taskbar`，05:27:05）→ 05:28:26 生成新 PDF。全程 `wpscloudsvr` 未重启、命名空间注册表项未被重写、没有留下 WPS 云盘目录的资源管理器窗口、无失忆窗口、无弹窗，事后 300 文件突发 0 弹窗。**即：普通使用「输出为PDF」不会复发**；前一次出事时的前置条件（WPS 整体重启 `qingrestart` + 重写入口注册 + 云盘目录窗口留开）这一次都不满足，所以触发机制仍未坐实。
 
 **复发后怎么定罪**：打开 `logs\zombie_guard.log`，找 `ZOMBIE` 行，看它前面 1 分钟内的 `PROC`（谁重启了）、`REG`（哪个键被重写）、`CLOUDWIN`（哪个窗口、何时开）。
 
