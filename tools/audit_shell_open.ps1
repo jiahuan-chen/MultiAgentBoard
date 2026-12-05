@@ -4,8 +4,11 @@
 
 $ErrorActionPreference = 'Continue'
 
-$exts = @('.md', '.log', '.json', '.txt', '.csv', '.html', '.url')
-$progIds = @('Markdown', 'LogFile', 'VSCode.json', 'ChromeHTML', 'MSEdgeHTML')
+$exts = @('.md', '.log', '.json', '.txt', '.csv', '.html', '.url',
+          '.toml', '.yaml', '.yml', '.ini', '.cfg', '.conf', '.jsonl', '.env', '.lock', '.sh',
+          '.patch', '.diff', '.orig', '.rej', '.editorconfig', '.gitignore', '.gitattributes', '.gitkeep', '.gitmodules',
+          '.db', '.sqlite', '.sqlite3', '.out', '.err', '.tmp', '.bak', '.pid')
+$progIds = @('Markdown', 'LogFile', 'VSCode.json', 'VSCode.textfile', 'ChromeHTML', 'MSEdgeHTML')
 
 Write-Host '== 扩展名关联（HKCU + HKLM 合并后的命令）=='
 foreach ($e in $exts) {

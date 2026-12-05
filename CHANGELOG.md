@@ -2,6 +2,18 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-06 凌晨 — 补齐文件关联 + Explorer「无关联」弹窗现场抓捕工具
+
+**现场定位**（豆包，只读监听抓到）：屏幕上两个「Explorer.EXE 该文件没有与之关联的应用」弹窗，对话框线程创建于 **01:29:36** 与 **02:04:59**；后者与 `D:\Agents\Workspace\DSH\work\board\.cdpdebug\chrome.err` 的写入同秒，且 `.out/.err` 在本机**无任何关联**——DSH 调试 CDP 时打开自己产出的 `.out/.err` 即弹。弹窗与权限/提权无关；单纯生成文件不会弹，必须有进程执行"打开"动作（脚本里查不到，属对话型 agent 的一次性 shell 命令）。
+
+- `tools/fix_file_associations.ps1` 扩展（按用户规则）：
+  - **代码/配置类 → VS Code**：`.toml .yaml .yml .cfg .conf .jsonl .env .lock .sh .patch .diff .orig .rej .editorconfig .gitignore .gitattributes .gitkeep .gitmodules .db .sqlite .sqlite3`（`.ini` 已有用户默认应用，跳过）
+  - **其余文本类 → 记事本**：`.out .err .tmp .bak .pid`
+  - 只写 HKCU；已有 `UserChoice` 的扩展名跳过；末尾用 `AssocQueryString` 验证 ShellExecute 实际命令（无弹窗），结果全部 OK。
+- 新增 `tools/catch_noassoc_popup.ps1`（只读监听，后台常驻）：发现 `#32770 / Explorer.EXE` 对话框即记录正文(UIA)、对话框线程创建时间、此前 8s 内新启动进程的完整命令行与父进程 → `logs/noassoc_popup.log`。**再弹时看日志即可知道是哪家 agent、哪条命令、打开了什么**。停止：`tools/stop_popup_watch.ps1`；查看当前弹窗：`tools/inspect_explorer_dialogs.ps1`。
+- `tools/audit_shell_open.ps1` 的后缀清单扩到上述全部后缀。
+- 治本仍需：各 agent 规则里禁止用 shell 打开文件（路径当文本给用户）。
+
 ## 2026-12-06 凌晨 — v0.8.0 CDP Worker 适配器（执行层接进原控制器）
 
 **定调**：不弃用原控制器，也不让某个主席 Agent 接管全局；把「宿主拥有的 GUI 页面」做成一种新的
