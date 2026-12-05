@@ -1539,6 +1539,8 @@ _CDP_BROWSERS: dict[int, subprocess.Popen] = {}
 _CDP_WORKERS: dict[str, subprocess.Popen] = {}
 _CDP_LOCK = threading.Lock()
 CDP_BASE = Path(__file__).parent
+# 让浏览器/worker 脱离 board 进程树：board 重启不会把它们一起带走
+_DETACH_FLAGS = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
 def _is_loopback_request(request: Request) -> bool:
@@ -1615,7 +1617,7 @@ def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any
         "--no-first-run",
         "--no-default-browser-check",
         req.url,
-    ], cwd=str(CDP_BASE))
+    ], cwd=str(CDP_BASE), creationflags=_DETACH_FLAGS)
     with _CDP_LOCK:
         _CDP_BROWSERS[req.port] = proc
     okay = False
@@ -1708,7 +1710,8 @@ def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, 
     log_dir = CDP_BASE / ".cdp-logs"
     log_dir.mkdir(exist_ok=True)
     log_file = open(log_dir / f"{req.agent_id}.log", "a", encoding="utf-8")
-    proc = subprocess.Popen(args, cwd=str(CDP_BASE), stdout=log_file, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(args, cwd=str(CDP_BASE), stdout=log_file, stderr=subprocess.STDOUT,
+                            creationflags=_DETACH_FLAGS)
     with _CDP_LOCK:
         _CDP_WORKERS[req.agent_id] = proc
     return {"ok": True, "pid": proc.pid,
