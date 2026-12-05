@@ -177,6 +177,8 @@ class BoardRun:
     output_path: str | None = None
     supplement_done: bool = False
     supplement_answer_ids: list[str] = field(default_factory=list)
+    # v0.4.3 分级准入：true 时拒绝 human_in_loop 成员
+    require_unattended: bool = False
     # v0.4 阻塞/降级留痕
     paused_reason: str | None = None
     paused_stage: str | None = None
@@ -261,13 +263,15 @@ class CreateRunRequest(BaseModel):
     quorum_timeout_sec: float = Field(default=30.0, gt=0)
     task_lease_sec: float = Field(default=60.0, gt=0)
     rubric: list[str] = Field(default_factory=lambda: ["正确性", "完整性", "可执行性"])
+    # v0.4.3 分级准入：为 true 时拒绝 human_in_loop 成员（要求真正无人值守）
+    require_unattended: bool = False
 
 
 # ---------------------------------------------------------------------------
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.2"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.3"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -407,7 +411,18 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($tpl)
 def _notify_blocked(
     run: BoardRun, task: TaskItem, agent: str, retries: int, reason: str, needs_human: bool = False
 ) -> dict[str, Any]:
-    """v0.4 阻塞通知：网页红点/声音/桌面通知同源，明确写清谁、卡哪步、重试几次。"""
+    """v0.4 阻塞通知：网页红点/声音/桌面通知同源，明确写清谁、卡哪步、重试几次。
+
+    v0.4.3 去重：同一任务 + 同一原因只保留一条未读；状态升级（reason 改变）才再报。
+    """
+    for old in _NOTIFICATIONS:
+        if (
+            old.get("task_id") == task.task_id
+            and old.get("reason") == reason
+            and old.get("needs_human") == needs_human
+            and not old.get("acked")
+        ):
+            return old
     if needs_human:
         message = f"{agent} 需人工接管：卡在 {task.stage}（{reason}），已停止自动重排"
     else:
@@ -426,6 +441,7 @@ def _notify_blocked(
         "action": "takeover" if needs_human else "retry_exhausted",
         "message": message,
         "acked": False,
+        "auto_acked": False,
         "desktop": None,
     }
     _NOTIFICATIONS.append(rec)
@@ -439,6 +455,18 @@ def _notify_blocked(
 
         threading.Thread(target=_bg, daemon=True).start()
     return rec
+
+
+def _ack_task_notifications(task_id: str, why: str = "task_done") -> int:
+    """v0.4.3 任务完成/释放/剔除后，把该任务的未读通知自动消解，避免通知风暴。"""
+    n = 0
+    for rec in _NOTIFICATIONS:
+        if rec.get("task_id") == task_id and not rec.get("acked"):
+            rec["acked"] = True
+            rec["auto_acked"] = True
+            rec["acked_reason"] = why
+            n += 1
+    return n
 
 
 def _pause_run(run: BoardRun, reason: str, now: float) -> None:
@@ -668,6 +696,22 @@ def _evaluate_quorum(run: BoardRun, now: float) -> None:
             selected_participants.append(wid)
 
     if not absent and chosen_merger and len(selected_participants) >= run.min_participants:
+        # v0.4.3 分级准入：要求无人值守时，human_in_loop 成员直接拒绝并点名
+        if run.require_unattended:
+            bad = [
+                aid
+                for aid in list(dict.fromkeys(selected_participants + [chosen_merger]))
+                if aid in online_workers and online_workers[aid].execution_mode == "human_in_loop"
+            ]
+            if bad:
+                run.stage = "failed"
+                run.absent_agents = bad
+                run.error = (
+                    f"require_unattended=true，但以下成员是 human_in_loop：{bad}；"
+                    "请改用常驻桥/API 入口的 worker，或去掉该参数"
+                )
+                _ev(run, "unattended_rejected", agents=bad)
+                return
         run.participants = selected_participants
         run.merger_id = chosen_merger
         run.absent_agents = []
@@ -1006,12 +1050,15 @@ def _current_turn(run: BoardRun) -> dict[str, Any]:
 
 def _serialize_run(run: BoardRun) -> dict[str, Any]:
     hide_authors = run.stage in ("waiting_quorum", "answering", "reviewing")
+    # v0.4.3 作答阶段对所有人隐藏答案正文（防后答者被锚定），评审阶段再解密
+    hide_content = run.stage in ("waiting_quorum", "answering")
     answers_view = [
         {
             "answer_id": a.answer_id,
             "agent_id": None if hide_authors else a.agent_id,
-            "content": a.content,
+            "content": None if hide_content else a.content,
             "content_len": len(a.content),
+            "hidden": hide_content,
         }
         for a in run.answers
     ]
@@ -1045,6 +1092,7 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "created_at": run.created_at,
         "paused_reason": run.paused_reason,
         "paused_stage": run.paused_stage,
+        "require_unattended": run.require_unattended,
         "degraded_agents": run.degraded_agents,
         "blocked_tasks": blocked_view,
         "progress": {
@@ -1399,10 +1447,20 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             final_answer = str(req.payload.get("final_answer", "")).strip()
             if not final_answer:
                 raise HTTPException(status_code=400, detail="Missing payload.final_answer")
+            unresolved = list(req.payload.get("unresolved", []))
+            # v0.4.3 服务端置信度上限：评审稀疏 / 未决项多时不允许 merger 自报过高
+            reviews_per_answer = len(target_run.reviews) / max(1, len(target_run.answers))
+            cap = 0.95 - 0.05 * len(unresolved) - (0.10 if reviews_per_answer < 2 else 0.0)
+            cap = round(max(0.30, min(0.95, cap)), 2)  # 两位小数，避免 0.7999999 误触补轮阈值
+            asked = float(req.payload.get("confidence", 0.0))
+            conf = min(asked, cap)
+            if conf < asked:
+                _ev(target_run, "confidence_clamped", asked=asked, capped=conf,
+                    cap=round(cap, 3), reviews_per_answer=round(reviews_per_answer, 2))
             target_run.final = FinalResult(
                 final_answer=final_answer,
-                unresolved=list(req.payload.get("unresolved", [])),
-                confidence=float(req.payload.get("confidence", 0.0)),
+                unresolved=unresolved,
+                confidence=conf,
                 top2_answer_ids=target_run.top2_answer_ids,
                 score_board=target_run.score_board,
             )
@@ -1420,6 +1478,7 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
         target_task.status = "completed"
         worker.last_task_at = now
         worker.fail_streak = 0
+        _ack_task_notifications(target_task.task_id, "submitted")
         _ev(target_run, "submitted", task=target_task.task_id, agent=worker.agent_id, stage=target_task.stage)
         _advance_stage_if_ready(target_run)
         resp = {
@@ -1540,7 +1599,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.4.2",
+            "version": "0.4.3",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
@@ -1718,6 +1777,7 @@ def create_run(req: CreateRunRequest) -> dict[str, Any]:
         task_lease_sec=req.task_lease_sec,
         rubric=req.rubric,
         quorum_deadline=now + req.quorum_timeout_sec,
+        require_unattended=req.require_unattended,
     )
     with _LOCK:
         _sweep_expired(now)
@@ -1730,6 +1790,7 @@ def create_run(req: CreateRunRequest) -> dict[str, Any]:
         "participants": run.participants,
         "absent_agents": run.absent_agents,
         "error": run.error,
+        "require_unattended": run.require_unattended,
         "view_url": f"/runs/{run.run_id}/view",
     }
 
@@ -1943,7 +2004,7 @@ def result_page(run_id: str) -> str:
         html += `<div class="card"><h3>任务队列与租约状态（括号内=现在轮到谁）</h3><pre>${{d.tasks.map(t => `[${{t.stage}}] ${{t.task_id}} | ${{t.status}} | 轮到=${{t.assigned_to || t.preferred_agent_id}} | attempts=${{t.attempts}} | orphaned=${{t.orphaned}} | 租约至=${{t.lease_expires_at ? new Date(t.lease_expires_at * 1000).toLocaleTimeString() : '-'}}`).join('\\n')}}</pre></div>`;
       }}
       if (d.answers && d.answers.length) {{
-        html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}<pre>${{a.content}}</pre></div>`).join('') + `</div>`;
+        html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}${{a.hidden ? ' <i style="color:#b45309">（作答阶段正文对所有人隐藏，进入评审后可见；长度 ' + a.content_len + ' 字）</i>' : ''}}${{a.hidden ? '' : `<pre>${{a.content}}</pre>`}}</div>`).join('') + `</div>`;
       }}
       document.getElementById('app').innerHTML = html;
       const sig = d.stage + ':' + (d.blocked_tasks || []).length + ':' + (d.paused_reason || '') + ':' + (d.current_blocker ? d.current_blocker.kind : '');

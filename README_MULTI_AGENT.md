@@ -40,11 +40,13 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?}`：幂等键同 key 重复提交回放首次结果；`awaiting_ack` 提交视为隐式 ACK
 - `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期 ACK 截止/执行租约，不限次数
 - `POST /tasks/release` `{agent_id, task_id, lease_id}`：P0 主动放弃已领任务立即回池，不必等租约到期
-- `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[]}`
+- `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[], require_unattended?}`：`require_unattended=true` 时 human_in_loop 成员会被拒绝并点名（v0.4.3）
 - `POST /runs/{run_id}/resume`：恢复被阻塞暂停的 run（重置 blocked 任务、解除相关隔离）
-- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`（含 lease_expires_at/ack_deadline/attempts/content_len/blocked_tasks）、`GET /workers`（含 ready/quarantined/execution_mode）、`GET /health`
+- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`（含 lease_expires_at/ack_deadline/attempts/content_len/blocked_tasks/current_turn/current_blocker/require_unattended）、`GET /workers`（含 ready/quarantined/execution_mode）、`GET /health`
+- **作答期隐藏正文**（v0.4.3）：`waiting_quorum/answering` 阶段 `answers[].content=null`、`hidden=true`，只给 `content_len`；进入 `reviewing` 自动解密全文（防止后答者被锚定）
+- `POST /tasks/submit`（merging）会校验 `confidence` 上限：`0.95 - 0.05×unresolved 数 - (评审密度<2 ? 0.10 : 0)`，超出会被夹到上限并记 `confidence_clamped`
 - `GET /runs/{id}/events`、`GET /events`：P0 append-only 事件流水（run 级 / 全局 worker 生命周期）
-- `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）
+- `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重，任务提交后自动 ack（`auto_acked=true`）
 - `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
 ## 任务状态机（v0.4）

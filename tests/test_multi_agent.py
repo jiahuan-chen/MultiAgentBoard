@@ -313,6 +313,65 @@ def main() -> None:
         assert v2b["ready"] is True, v2b
         print("V04_RESUME: YES")
 
+        # v0.4.3 通知自动消解：把 v2 的任务做完，之前那条 needs_human 通知应自动 ack
+        _, rc2 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert rc2["has_task"], rc2
+        req_json("POST", "/tasks/ack", {"agent_id": "v2", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"]})
+        req_json("POST", "/tasks/submit", {"agent_id": "v2", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "v2 answer done"}})
+        _, ntf2 = req_json("GET", "/notifications")
+        assert all(n["acked"] for n in ntf2["items"] if n["agent_id"] == "v2"), ntf2
+        print("V043_NOTIFICATION_AUTO_ACKED: YES")
+
+        # 5.7 v0.4.3：作答期隐藏正文 / 置信度上限 / require_unattended 准入
+        for aid in ("q1", "q2"):
+            register(aid, ["answer", "review", "objection"])
+        register("qm", ["merge"])
+        _, qrun = req_json("POST", "/runs", {
+            "question": "v043 hidden + confidence cap",
+            "required_agents": ["q1", "q2"], "min_participants": 2,
+            "merger_id": "qm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        qid = qrun["run_id"]
+        answer(qid, "q1", "q1 的答案内容")
+        _, qr1 = req_json("GET", f"/runs/{qid}")
+        a0 = qr1["answers"][0]
+        assert a0["hidden"] is True and a0["content"] is None and a0["content_len"] > 0, a0
+        print("V043_ANSWERING_CONTENT_HIDDEN: YES (len=%d)" % a0["content_len"])
+        answer(qid, "q2", "q2 的答案内容")
+        review(qid, "q1", 8.0)
+        review(qid, "q2", 9.0)
+        _, qr2 = req_json("GET", f"/runs/{qid}")
+        assert qr2["stage"] == "merging", qr2
+        assert all(a["content"] for a in qr2["answers"]), qr2["answers"]
+        print("V043_REVIEW_CONTENT_VISIBLE: YES")
+        _, ms = req_json("POST", "/tasks/claim", {"agent_id": "qm", "run_id": qid})
+        assert ms["has_task"] and ms["stage"] == "merging", ms
+        _, msub = req_json("POST", "/tasks/submit", {
+            "agent_id": "qm", "task_id": ms["task_id"], "lease_id": ms["lease_id"],
+            "payload": {"final_answer": "终稿", "unresolved": ["a"], "confidence": 0.99},
+        })
+        assert msub["ok"], msub
+        _, qr3 = req_json("GET", f"/runs/{qid}")
+        assert abs(qr3["final"]["confidence"] - 0.80) < 1e-6, qr3["final"]
+        assert qr3["stage"] == "objecting", qr3  # 未因 conf 触发补轮（0.80 不低于阈值）
+        print("V043_CONFIDENCE_CAPPED: 0.99 -> %.2f" % qr3["final"]["confidence"])
+        object_all(qid, ["q1", "q2"])
+
+        # require_unattended=true 必须拒绝 human_in_loop
+        register("hu1", ["answer", "review", "objection"])
+        req_json("POST", "/workers/hu1/mode", {"execution_mode": "human_in_loop"})
+        register("ru1", ["answer", "review", "objection"])
+        register("rum", ["merge"])
+        _, ur = req_json("POST", "/runs", {
+            "question": "unattended gate test",
+            "required_agents": ["hu1", "ru1"], "min_participants": 2,
+            "merger_id": "rum", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+            "require_unattended": True,
+        })
+        assert ur["stage"] == "failed", ur
+        assert "human_in_loop" in (ur.get("error") or ""), ur
+        print("V043_UNATTENDED_GATE: YES ->", (ur["error"] or "")[:70])
+
         # 5.6 v0.4「需人工接管」模式：超时不重试，直接 blocked + needs_human 通知；长轮询
         register("h1", ["answer", "review", "objection"])
         req_json("POST", "/workers/h1/mode", {"execution_mode": "human_in_loop"})

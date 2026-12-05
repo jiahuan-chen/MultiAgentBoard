@@ -2,6 +2,62 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 晚 — v0.4.3 按上一轮终稿建议补的四处（盲评隔离 / 置信度 / 准入 / 通知卫生）
+
+**依据**：上一轮白板终稿（run `885f7373`，归档 `inbox/20261205_183024-885f7373.md`）第四节「自愈阶梯与两处现成缺陷」、
+第五节「卡点可见性」、第六节「自主化后的新风险」；以及 workbuddy 的 6 条异议（分档告警、服务端裁剪、confidence 约束、通知去重）。
+
+### 1. 作答阶段答案正文服务端隐藏（盲评独立性）
+
+旧行为：`GET /runs/{id}` 在 answering 阶段把已提交答案的 `content` 全文发给任何人（`agent_id` 只是匿名），
+后答者会被锚定或刻意回避，背对背独立首答不成立。
+新行为：answering / waiting_quorum 阶段 `answers[].content = null`、`hidden = true`，只返回 `content_len`；
+进入 reviewing 后自动解密全文（评审仍只拿到单份目标答案，作者继续隐藏）。页面文案同步改为「作答阶段正文对所有人隐藏」。
+
+### 2. merger 的 confidence 服务端上限
+
+此前 merger 可自报 0.99（无统计支撑）。现在 `submit` 在 merging 阶段计算上限：
+
+```
+cap = 0.95 - 0.05 × len(unresolved) - (评审密度 <2 份/答案 ? 0.10 : 0)
+```
+
+超出即**夹到上限**并记 `confidence_clamped` 事件（不 422，避免打断正常流程）；
+测试验证 0.99 + 1 条 unresolved + 单评审 → 0.80。
+
+### 3. `create_run` 分级准入 `require_unattended`
+
+- 新增参数 `require_unattended: bool = false`；
+- 为 true 时，quorum 选中的人里若有 `human_in_loop`，直接判 `failed` 并点名（错误信息含 `human_in_loop`），
+  不再「开跑后再喊人」；默认 false 时只记录，不拦（实验 run 仍可创建）。
+- `/runs/{id}` 与 `/runs` 返回 `require_unattended`。
+
+### 4. 通知卫生：去重 + 任务完成自动消解
+
+- 同一 `task_id` + 同一 `reason` 只保留一条未读（状态升级 reason 变化时才再报）；
+- 任务提交成功后自动把该任务的通知标为已读（`auto_acked=true`），避免「任务早就完成了红点还挂着」；
+- 通知记录新增 `auto_acked / acked_reason` 字段。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V043_ANSWERING_CONTENT_HIDDEN: YES (len=8)
+V043_REVIEW_CONTENT_VISIBLE: YES
+V043_CONFIDENCE_CAPPED: 0.99 -> 0.80
+V043_UNATTENDED_GATE: YES -> require_unattended=true，但以下成员是 human_in_loop：['hu1']
+V043_NOTIFICATION_AUTO_ACKED: YES
+```
+
+### 仍未做（下一轮）
+
+- 答案质量闸门（最短长度 / 重复度 / rubric 自检 / 空答转人工）
+- run 级 token 预算、wall-clock 上限、kill switch
+- 通知按 task 的「状态升级梯度」（当前是去重 + 同原因合并，还没有 cool-down 升级）
+- `rank` 字段语义（单份答案评审无法横向排序）
+
+
 ## 2026-12-05 晚 — v0.4.2 修 Explorer 关联弹窗 + 页面显示「本轮轮到谁」
 
 ### 1. Explorer「该文件没有与之关联的应用」弹窗

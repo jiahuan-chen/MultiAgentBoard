@@ -66,6 +66,18 @@
 
 **剩余（下一轮）**：P1 SSE（只推 events）+ 富前端（租约倒计时/能力池）；P2 控制面（仅脚本型 + 鉴权 + 回执审计）；落库持久化 / token 预算 / 可选主持人。
 
+## v0.4.3（2026-12-05 晚，DSH）：按上一轮终稿建议补四处
+
+依据 run `885f7373` 终稿与 workbuddy 的 6 条异议，补了四处能落地的：
+
+1. **作答期正文服务端隐藏**：answering/waiting_quorum 期 `answers[].content=null + hidden=true`，reviewing 再解密——修「后答者被锚定」。
+2. **confidence 服务端上限**：`0.95 - 0.05×unresolved - (评审密度<2 ? 0.10)`，超出夹上限并记 `confidence_clamped`。
+3. **`require_unattended` 分级准入**：true 时拒绝 human_in_loop 成员并点名；默认 false 只记录不拦。
+4. **通知卫生**：同任务同原因去重 + 任务提交后自动 ack（`auto_acked`）。
+
+**仍没做**：答案质量闸门、run 级 token/时间预算与 kill switch、通知 cool-down 梯度、rank 语义。这四项是下一轮候选。
+
+
 ## v0.4.0（2026-12-05 傍晚，DSH）：治“假在线”
 
 **问题**：注册/心跳只证明“连接在”，不证明“能接题”。claim 之后没有“是否真的开始干”的信号，导致两种静默挂死：常驻桥 claim 后等人工答案、租约到期反复重领（attempts 涨到 4–9）；对话型 Agent 被派活后没人叫醒，任务永远 pending，run 不归档。
