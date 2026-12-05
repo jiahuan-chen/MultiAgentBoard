@@ -1,4 +1,4 @@
-# 体检：哪些扩展名/协议没有关联应用（可能触发 Explorer 的「没有与之关联的应用」弹窗）
+﻿# 体检：哪些扩展名/协议没有关联应用（可能触发 Explorer 的「没有与之关联的应用」弹窗）
 #
 # 用法：powershell -ExecutionPolicy Bypass -File tools/audit_shell_open.ps1
 
@@ -31,6 +31,6 @@ Write-Host '== 项目里是否还有「用 shell 打开文件/URL」的调用（
 $root = Split-Path -Parent $PSScriptRoot
 $hits = Get-ChildItem $root -Recurse -File -Include *.py, *.ps1, *.bat, *.cmd -ErrorAction SilentlyContinue |
   Where-Object { $_.FullName -notmatch 'node_modules|__pycache__|\.test_tmp|\btools\b' } |
-  Select-String -Pattern 'os\.startfile|webbrowser\.open|Start-Process\s+[\''"]?(https?|file):|explorer\.exe' -ErrorAction SilentlyContinue
+  Select-String -Pattern 'os\.startfile|webbrowser\.open|explorer\.exe|Start-Process\s+.*(https?|file):' -ErrorAction SilentlyContinue
 if (-not $hits) { Write-Host '  OK：未发现 shell 打开调用' }
 else { $hits | ForEach-Object { Write-Host ("  {0}:{1}: {2}" -f $_.Path, $_.LineNumber, $_.Line.Trim()) } }
