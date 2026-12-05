@@ -1705,11 +1705,14 @@ def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, 
             "--cdp-port", str(req.port), "--role", req.role, "--capabilities", req.capabilities]
     if req.adapter:
         args += ["--adapter", req.adapter]
-    proc = subprocess.Popen(args, cwd=str(CDP_BASE))
+    log_dir = CDP_BASE / ".cdp-logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = open(log_dir / f"{req.agent_id}.log", "a", encoding="utf-8")
+    proc = subprocess.Popen(args, cwd=str(CDP_BASE), stdout=log_file, stderr=subprocess.STDOUT)
     with _CDP_LOCK:
         _CDP_WORKERS[req.agent_id] = proc
     return {"ok": True, "pid": proc.pid,
-            "output": f"CDP Worker「{req.agent_id}」已启动（pid {proc.pid}），端口 {req.port}；看下方 Agent 池是否在线。"}
+            "output": f"CDP Worker「{req.agent_id}」已启动（pid {proc.pid}），端口 {req.port}；日志：.cdp-logs/{req.agent_id}.log"}
 
 
 @app.post("/cdp/workers/stop")

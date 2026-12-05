@@ -199,10 +199,12 @@ class CDPWorker:
                 "(() => { const b = document.querySelector(%s);"
                 "  if (b && !b.disabled) { b.click(); return true; } return false; })()" % json.dumps(send)
             )
-            clicked = bool(self.cdp.evaluate(click_js))
-            if not clicked:
-                time.sleep(0.6)  # 有些框架要等一拍才把按钮 enable
+            clicked = False
+            for _ in range(12):  # 最多等 3.6s 让框架把发送键 enable
                 clicked = bool(self.cdp.evaluate(click_js))
+                if clicked:
+                    break
+                time.sleep(0.3)
             if not clicked:
                 self._press_enter()
         else:
@@ -355,6 +357,7 @@ class CDPWorker:
                 })
             except Exception:
                 pass
+            self.busy = False
             self.report("idle", detail=f"failed: {exc}")
         finally:
             stop_renew.set()
