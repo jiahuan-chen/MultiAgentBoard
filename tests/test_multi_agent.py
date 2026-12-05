@@ -103,6 +103,7 @@ def main() -> None:
         "pid": None,
     }]), encoding="utf-8")
     env["WORKER_REGISTRY"] = str(reg_path)
+    env["BRIDGE_TOKEN"] = "test-token"  # v0.6.0 P2 控制面共享令牌
 
     server = subprocess.Popen(
         [sys.executable, str(PROJECT_ROOT / "board_server.py")],
@@ -112,6 +113,7 @@ def main() -> None:
         env=env,
     )
     worker_proc = None
+    bridges: list[subprocess.Popen] = []
     try:
         for _ in range(25):
             try:
@@ -447,7 +449,42 @@ def main() -> None:
         assert all(t["status"] in ("dropped", "completed") for t in kst["tasks"]), kst["tasks"]
         print("V044_KILL_SWITCH: YES")
 
-        # 5.9 v0.5.0：SSE 推送（run 快照 + 通知流）
+        # 5.9 v0.6.0 P2：worker 控制面（bridge 指令 / 回执签名 / 审计 / 拒绝非 loopback）
+        bridge1 = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "examples" / "control_bridge.py"),
+             "--port", "8977", "--agent-id", "bw1",
+             "--state", str(tmp_root / "bridge1.json"), "--token", "test-token"],
+            cwd=str(PROJECT_ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        bridges.append(bridge1)
+        for _ in range(25):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8977/health", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.2)
+        register("bw1", ["answer", "review", "objection"])
+        req_json("POST", "/workers/bw1/mode", {"execution_mode": "resident_bridge", "bridge_url": "http://127.0.0.1:8977"})
+        ccode, cmd = req_json("POST", "/workers/bw1/command", {"cmd": "pause_claiming"})
+        assert ccode == 200 and cmd["ok"] and cmd["receipt"].get("sig"), (ccode, cmd)
+        with urllib.request.urlopen("http://127.0.0.1:8977/health", timeout=2) as r:
+            health = json.loads(r.read().decode())
+        assert health["paused"] is True, health
+        _, audit = req_json("GET", "/workers/bw1/commands")
+        assert audit["count"] >= 1 and audit["commands"][-1]["cmd"] == "pause_claiming", audit
+        badcmd_code, _ = req_json("POST", "/workers/bw1/command", {"cmd": "rm -rf"})
+        assert badcmd_code == 400, badcmd_code
+        register("bw_nobridge", ["answer"])
+        nb_code, _ = req_json("POST", "/workers/bw_nobridge/command", {"cmd": "pause_claiming"})
+        assert nb_code == 409, nb_code
+        register("bw_bad", ["answer"])
+        req_json("POST", "/workers/bw_bad/mode", {"execution_mode": "resident_bridge", "bridge_url": "http://10.1.2.3:9"})
+        badurl_code, _ = req_json("POST", "/workers/bw_bad/command", {"cmd": "status"})
+        assert badurl_code == 409, badurl_code
+        print("V060_CONTROL_PLANE: YES (pause applied, receipt signed, audit, non-loopback rejected)")
+
+        # 5.9b SSE 推送（run 快照 + 通知流）
         _, srun2 = req_json("POST", "/runs", {
             "question": "v050 sse test",
             "required_agents": ["g1", "g2"], "min_participants": 2,
@@ -598,6 +635,12 @@ def main() -> None:
 
         print("ALL TESTS PASSED")
     finally:
+        for b in bridges:
+            try:
+                b.terminate()
+                b.wait(timeout=3)
+            except Exception:
+                pass
         if worker_proc:
             worker_proc.terminate()
             worker_proc.wait(timeout=5)

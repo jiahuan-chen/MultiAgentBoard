@@ -2,6 +2,52 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 晚 — v0.6.0 P2：worker 控制面（bridge 指令 / 回执签名 / 审计）
+
+对应终稿第七节「P2 控制面」：只对常驻脚本型 worker 生效，对话型 agent 仍不可控。
+
+### board 侧
+
+- `POST /workers/{agent_id}/command` `{cmd, cmd_id?, params?}`：
+  - 指令白名单：`pause_claiming / resume_claiming / force_heartbeat / offline / reclaim / status`；
+  - **只允许 loopback bridge_url**（127.0.0.1 / localhost / ::1），非 loopback 409；
+  - 共享令牌 `BRIDGE_TOKEN`（默认 `local-bridge-token`），请求头 `X-Bridge-Token`；
+  - 回执校验：若 bridge 返回 `sig`，board 用 `HMAC-SHA256(token, f"{agent_id}|{cmd_id}|{cmd}|{applied_at}")` 校验，不符 502；
+  - 无 `bridge_url`（human_in_loop）→ 409「不可控」；未知指令 400；bridge 拒绝/不可达 → 502。
+- `GET /workers/{agent_id}/commands`：该 worker 的指令审计（时间/指令/cmd_id/ok/回执）。
+- `GET /workers/{agent_id}/bridge`：探测 bridge `/health`。
+- `WorkerInfo.last_receipt` 暴露在 `GET /workers`；全局事件 `worker_command` 留痕。
+
+### worker 侧
+
+- 新增 `examples/control_bridge.py`（纯标准库）：`GET /health`、`GET /status`、`POST /cmd`；
+  状态落盘到 `--state` 文件（paused/offline/reclaim_seq/force_heartbeat_seq/current_task/lease_id/last_error），
+  回执带 HMAC 签名。
+- `agent_worker.py` 新增 `--bridge-state`（或 `BRIDGE_STATE` 环境变量）：
+  - 每次领取前读状态：`offline` 停止领取、`paused` 跳过领取、`force_heartbeat_seq` 变化立即心跳；
+  - 领到任务后若 `reclaim_seq` 变化，立即 `POST /tasks/release` 还书；
+  - 领题/交卷/失败时把 `current_task/lease_id/last_error` 写回状态文件，供 bridge `/status` 暴露。
+
+### 前端
+
+- `/runs/{id}/view` 的「Agent 池」卡片：对有 `bridge_url` 的 worker 显示
+  `pause_claiming / resume_claiming / force_heartbeat / offline / reclaim` 按钮（点击即下发并刷新），
+  同时显示 bridge 地址与最近回执状态。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V060_CONTROL_PLANE: YES (pause applied, receipt signed, audit, non-loopback rejected)
+```
+
+### 仍未做
+
+- 落库持久化（`_RUNS`/审计仍内存态，重启丢）
+- bridge 指令的幂等回放（同一 `cmd_id` 重复下发目前会重复执行，幂等由 bridge 侧状态天然吸收）
+
+
 ## 2026-12-05 晚 — v0.5.0 P1：SSE 实时推送 + 富前端（事件流/租约倒计时/Agent 池）
 
 对应上一轮终稿第七节「P1 可观测」：SSE 只推事件与快照，不另造状态协议。

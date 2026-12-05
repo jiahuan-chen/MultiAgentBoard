@@ -29,9 +29,39 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from multi_agent_orchestrator import AgentConfig, OpenAICompatibleAdapter
+
+
+def _read_bridge_state(path: str | None) -> dict[str, Any]:
+    """v0.6.0 P2：读取控制桥共享状态（paused/offline/reclaim_seq/force_heartbeat_seq）。"""
+    if not path:
+        return {}
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _update_bridge_state(path: str | None, **kw: Any) -> None:
+    if not path:
+        return
+    p = Path(path)
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:
+        cur = {}
+    cur.update(kw)
+    cur["updated_at"] = time.time()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as exc:
+        print(f"[bridge] write state failed: {exc}")
 
 
 DEFAULT_PARTICIPANTS = [
@@ -154,6 +184,7 @@ class ActiveWorkerRunner:
         use_mock: bool,
         poll_interval: float,
         heartbeat_interval: float,
+        bridge_state: str | None = None,
     ) -> None:
         self.agent = agent
         self.capabilities = capabilities
@@ -161,6 +192,9 @@ class ActiveWorkerRunner:
         self.use_mock = use_mock
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
+        self.bridge_state = bridge_state
+        self._seen_reclaim = 0
+        self._seen_force_heartbeat = 0
         self.adapter = OpenAICompatibleAdapter()
         self.stop_event = threading.Event()
 
@@ -204,6 +238,22 @@ class ActiveWorkerRunner:
         hb_thread.start()
 
         while not self.stop_event.is_set():
+            # v0.6.0 P2：遵守控制桥状态（pause / offline / force_heartbeat）
+            state = _read_bridge_state(self.bridge_state)
+            if state:
+                if state.get("offline"):
+                    time.sleep(max(self.poll_interval, 2.0))
+                    continue
+                if state.get("paused"):
+                    time.sleep(max(self.poll_interval, 1.0))
+                    continue
+                fb = int(state.get("force_heartbeat_seq") or 0)
+                if fb > self._seen_force_heartbeat:
+                    self._seen_force_heartbeat = fb
+                    try:
+                        _post_json(f"{self.server_url}/workers/heartbeat", {"agent_id": self.agent.agent_id})
+                    except Exception as exc:
+                        print(f"[{self.agent.agent_id}] forced heartbeat failed: {exc}")
             try:
                 claimed = _post_json(
                     f"{self.server_url}/tasks/claim",
@@ -232,6 +282,22 @@ class ActiveWorkerRunner:
             stage = claimed["stage"]
             task_payload = claimed["payload"]
             print(f"[{self.agent.agent_id}] claimed task={task_id} run={run_id} stage={stage}")
+            _update_bridge_state(self.bridge_state, current_task=task_id, lease_id=lease_id, last_error=None)
+
+            # v0.6.0 P2：bridge 要求 reclaim 时立刻还书（在下一次生成前处理）
+            state2 = _read_bridge_state(self.bridge_state)
+            if int(state2.get("reclaim_seq") or 0) > self._seen_reclaim:
+                self._seen_reclaim = int(state2.get("reclaim_seq") or 0)
+                try:
+                    _post_json(
+                        f"{self.server_url}/tasks/release",
+                        {"agent_id": self.agent.agent_id, "task_id": task_id, "lease_id": lease_id},
+                    )
+                    print(f"[{self.agent.agent_id}] task={task_id} released by bridge reclaim")
+                except Exception as exc:
+                    print(f"[{self.agent.agent_id}] reclaim release failed: {exc}")
+                _update_bridge_state(self.bridge_state, current_task=None, lease_id=None)
+                continue
 
             # v0.4 ACK：领到题先确认“开始干”，否则 30s 无 ACK 会被监督器判为假在线
             try:
@@ -260,8 +326,10 @@ class ActiveWorkerRunner:
                     },
                 )
                 print(f"[{self.agent.agent_id}] submitted task={task_id} -> stage={sub_res['stage']}")
+                _update_bridge_state(self.bridge_state, current_task=None, lease_id=None, last_error=None)
             except Exception as exc:
                 print(f"[{self.agent.agent_id}] task={task_id} failed: {exc}")
+                _update_bridge_state(self.bridge_state, last_error=str(exc)[:200])
                 time.sleep(self.poll_interval)
 
 
@@ -280,6 +348,8 @@ def main() -> None:
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding API key")
     parser.add_argument("--interval", type=float, default=0.6, help="Task claim polling interval (s)")
     parser.add_argument("--heartbeat", type=float, default=4.0, help="Heartbeat interval (s)")
+    parser.add_argument("--bridge-state", default=os.getenv("BRIDGE_STATE", ""),
+                        help="v0.6.0 P2：控制桥共享状态文件（examples/control_bridge.py --state）")
     args = parser.parse_args()
 
     if not args.mock and not os.getenv(args.api_key_env, ""):
@@ -314,6 +384,7 @@ def main() -> None:
             use_mock=args.mock,
             poll_interval=args.interval,
             heartbeat_interval=args.heartbeat,
+            bridge_state=args.bridge_state or None,
         )
         runners.append(runner)
         t = threading.Thread(target=runner.run, daemon=True)

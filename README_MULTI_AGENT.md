@@ -49,6 +49,30 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `GET /runs/{id}/events`、`GET /events`：P0 append-only 事件流水（run 级 / 全局 worker 生命周期）
 - `GET /runs/{id}/stream`（SSE，v0.5.0）：`snapshot` 事件推 run 快照（变化才推）、`events` 推增量事件、`gone` 表示 run 不存在；空闲每 15s 发 keep-alive
 - `GET /notifications/stream`（SSE，v0.5.0）：未读通知变化时推 `notifications` 事件
+- `POST /workers/{agent_id}/command` `{cmd, cmd_id?, params?}`（v0.6.0 P2）：向 worker 的本地 bridge 下发
+  `pause_claiming / resume_claiming / force_heartbeat / offline / reclaim / status`；
+  仅允许 loopback `bridge_url`，需 `X-Bridge-Token`，回执用 HMAC 校验，全部记审计
+- `GET /workers/{agent_id}/commands`：指令审计；`GET /workers/{agent_id}/bridge`：bridge 健康探测
+
+## worker 控制面（P2）
+
+```
+board  --POST /workers/{id}/command-->  bridge(127.0.0.1:8901)  --state 文件-->  agent_worker(--bridge-state)
+```
+
+```powershell
+# 1) worker 侧起控制桥（与 board 用同一个 BRIDGE_TOKEN）
+python examples\control_bridge.py --port 8901 --agent-id workbuddy_main --state .\state\wb.json
+# 2) worker 带上共享状态文件
+python agent_worker.py --server http://127.0.0.1:8765 --bridge-state .\state\wb.json
+# 3) 注册时给出 bridge_url
+#    POST /workers/workbuddy_main/mode {"execution_mode":"resident_bridge","bridge_url":"http://127.0.0.1:8901"}
+# 4) 下发指令
+#    POST /workers/workbuddy_main/command {"cmd":"pause_claiming"}
+```
+
+安全边界：只接受 loopback；共享 token；指令白名单；回执签名；审计只追加。对话型 agent 没有 bridge_url，**不可控**，UI 只显示「仅 pull」。
+
 - `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报
 - `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 

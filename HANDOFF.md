@@ -97,6 +97,20 @@
 
 **仍未做**：P2 worker 控制面、落库持久化。
 
+## v0.6.0（2026-12-05 晚，DSH）：P2 worker 控制面
+
+1. **board 侧**：`POST /workers/{id}/command`（pause/resume/force_heartbeat/offline/reclaim/status）；
+   仅 loopback bridge_url；共享 `BRIDGE_TOKEN`；HMAC 回执校验；`GET /workers/{id}/commands` 审计；
+   `GET /workers/{id}/bridge` 健康探测；无 bridge_url 的 worker 一律 409「不可控」。
+2. **worker 侧**：新增 `examples/control_bridge.py`（纯标准库 HTTP 桥，状态落盘 + 签名回执）；
+   `agent_worker.py --bridge-state` 读状态遵守 paused/offline/force_heartbeat/reclaim，并回写 current_task/lease/last_error。
+3. **前端**：Agent 池卡片给有 bridge 的 worker 加 5 个控制按钮。
+
+验证：`V060_CONTROL_PLANE` 全过（pause 生效、回执签名、审计、非 loopback 拒绝）。
+
+**仍未做**：落库持久化；bridge 指令幂等回放（cmd_id 目前不缓存）。
+
+
 
 
 

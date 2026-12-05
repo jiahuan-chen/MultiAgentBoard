@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import inspect
 import json
 import os
@@ -51,6 +52,8 @@ import string
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -95,6 +98,11 @@ RUN_MAX_WALL_SEC = float(os.getenv("RUN_MAX_WALL_SEC", "7200"))  # run 级 wall-
 RUN_MAX_TOKENS = int(os.getenv("RUN_MAX_TOKENS", "2000000"))  # run 级 token 预算（客户端可选上报）
 NOTIFY_COOLDOWN_SEC = float(os.getenv("NOTIFY_COOLDOWN_SEC", "120"))  # 同任务同等级通知冷却
 
+# v0.6.0 P2 worker 控制面
+BRIDGE_TOKEN = os.getenv("BRIDGE_TOKEN", "local-bridge-token")  # board 与 worker bridge 的共享令牌
+BRIDGE_TIMEOUT_SEC = float(os.getenv("BRIDGE_TIMEOUT_SEC", "5.0"))
+BRIDGE_COMMANDS = ("pause_claiming", "resume_claiming", "force_heartbeat", "offline", "reclaim", "status")
+
 
 # ---------------------------------------------------------------------------
 # Data Models
@@ -117,6 +125,7 @@ class WorkerInfo:
     fail_streak: int = 0  # 连续 ACK/执行超时次数
     quarantined_until: float | None = None
     last_stall_reason: str | None = None
+    last_receipt: dict[str, Any] | None = None  # v0.6.0 P2 最近一次 bridge 回执
 
 
 @dataclass
@@ -236,6 +245,13 @@ class KillRunRequest(BaseModel):
     reason: str = "operator kill switch"
 
 
+class WorkerCommandRequest(BaseModel):
+    """v0.6.0 P2：向 worker 的本地 bridge 下发控制指令。"""
+    cmd: str = Field(..., min_length=1)
+    cmd_id: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class SubmitTaskRequest(BaseModel):
     agent_id: str = Field(..., min_length=1)
     task_id: str = Field(..., min_length=1)
@@ -295,7 +311,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.5.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.6.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -315,6 +331,8 @@ _GLOBAL_EVENTS: list[dict[str, Any]] = []
 _LAUNCHED: dict[str, subprocess.Popen] = {}
 # v0.4 阻塞通知队列（网页红点 / 声音 / 桌面通知同源，只追加）
 _NOTIFICATIONS: list[dict[str, Any]] = []
+# v0.6.0 P2 控制面审计（只追加）
+_COMMAND_AUDIT: list[dict[str, Any]] = []
 # P3: 静态 worker 注册表文件
 REGISTRY_PATH = Path(os.getenv("WORKER_REGISTRY", str(Path(__file__).parent / "workers_registry.json")))
 
@@ -1298,6 +1316,103 @@ def set_worker_mode(agent_id: str, req: SetModeRequest) -> dict[str, Any]:
         return {"ok": True, "agent_id": agent_id, "execution_mode": w.execution_mode, "bridge_url": w.bridge_url}
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+        return p.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _record_command(agent_id: str, cmd: str, cmd_id: str, ok: bool, receipt: dict[str, Any]) -> None:
+    with _LOCK:
+        _COMMAND_AUDIT.append(
+            {"ts": time.time(), "agent_id": agent_id, "cmd": cmd, "cmd_id": cmd_id, "ok": ok, "receipt": receipt}
+        )
+        _gev("worker_command", agent=agent_id, cmd=cmd, cmd_id=cmd_id, ok=ok)
+
+
+def _bridge_post(bridge_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        bridge_url.rstrip("/") + "/cmd",
+        data=data,
+        headers={"Content-Type": "application/json", "X-Bridge-Token": BRIDGE_TOKEN},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=BRIDGE_TIMEOUT_SEC) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+@app.post("/workers/{agent_id}/command")
+def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
+    """v0.6.0 P2：把 pause/resume/force_heartbeat/offline/reclaim 下发给 worker 的本地 bridge。
+
+    安全：只接受 loopback bridge_url；共享 token；指令白名单；回执签名校验；全量审计。
+    """
+    cmd_id = req.cmd_id or uuid.uuid4().hex[:10]
+    if req.cmd not in BRIDGE_COMMANDS:
+        raise HTTPException(status_code=400, detail=f"cmd must be one of {list(BRIDGE_COMMANDS)}")
+    with _LOCK:
+        w = _WORKERS.get(agent_id)
+        if not w:
+            raise HTTPException(status_code=404, detail="Worker not registered")
+        bridge_url = w.bridge_url
+        if not bridge_url:
+            raise HTTPException(status_code=409, detail="worker has no bridge_url（human_in_loop 不可控）")
+        if not _is_loopback_url(bridge_url):
+            raise HTTPException(status_code=409, detail="bridge_url must be loopback (127.0.0.1/localhost)")
+    payload = {"cmd_id": cmd_id, "agent_id": agent_id, "cmd": req.cmd, "params": req.params}
+    try:
+        receipt = _bridge_post(bridge_url, payload)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        _record_command(agent_id, req.cmd, cmd_id, False, {"http_error": exc.code, "detail": detail})
+        raise HTTPException(status_code=502, detail=f"bridge rejected: {exc.code} {detail}")
+    except Exception as exc:
+        _record_command(agent_id, req.cmd, cmd_id, False, {"error": str(exc)[:300]})
+        raise HTTPException(status_code=502, detail=f"bridge unreachable: {exc}")
+    sig = receipt.get("sig")
+    if sig:
+        expected = hmac.new(
+            BRIDGE_TOKEN.encode("utf-8"),
+            f"{agent_id}|{cmd_id}|{req.cmd}|{receipt.get('applied_at')}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(str(sig), expected):
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "bad_signature"})
+            raise HTTPException(status_code=502, detail="bad receipt signature")
+    ok = bool(receipt.get("ok"))
+    _record_command(agent_id, req.cmd, cmd_id, ok, receipt)
+    with _LOCK:
+        w.last_receipt = receipt
+    return {"ok": ok, "agent_id": agent_id, "cmd": req.cmd, "cmd_id": cmd_id, "receipt": receipt}
+
+
+@app.get("/workers/{agent_id}/commands")
+def worker_commands(agent_id: str) -> dict[str, Any]:
+    with _LOCK:
+        items = [c for c in _COMMAND_AUDIT if c["agent_id"] == agent_id]
+        return {"agent_id": agent_id, "count": len(items), "commands": items}
+
+
+@app.get("/workers/{agent_id}/bridge")
+def worker_bridge_health(agent_id: str) -> dict[str, Any]:
+    with _LOCK:
+        w = _WORKERS.get(agent_id)
+        if not w:
+            raise HTTPException(status_code=404, detail="Worker not registered")
+        url = w.bridge_url
+    if not url:
+        raise HTTPException(status_code=409, detail="worker has no bridge_url")
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=BRIDGE_TIMEOUT_SEC) as resp:
+            return {"ok": True, "agent_id": agent_id, "bridge_url": url, "health": json.loads(resp.read().decode())}
+    except Exception as exc:
+        return {"ok": False, "agent_id": agent_id, "bridge_url": url, "error": str(exc)[:300]}
+
+
 @app.get("/workers")
 def list_workers() -> dict[str, Any]:
     now = time.time()
@@ -1317,6 +1432,7 @@ def list_workers() -> dict[str, Any]:
                 "last_stall_reason": w.last_stall_reason,
                 "execution_mode": w.execution_mode,
                 "bridge_url": w.bridge_url,
+                "last_receipt": w.last_receipt,
                 "unattended": w.execution_mode == "resident_bridge",
                 "seconds_since_heartbeat": round(now - w.last_heartbeat, 2),
             }
@@ -1725,7 +1841,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.5.0",
+            "version": "0.6.0",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
@@ -2188,12 +2304,26 @@ def result_page(run_id: str) -> str:
       el.scrollTop = el.scrollHeight;
       if (events.some(e => ['task_blocked', 'budget_notified', 'run_paused'].includes(e.kind))) beep();
     }}
+    async function sendCmd(agentId, cmd) {{
+      try {{
+        const res = await fetch('/workers/' + agentId + '/command', {{
+          method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{cmd: cmd}})
+        }});
+        const d = await res.json();
+        appendEvents([{{ts: Date.now() / 1000, kind: 'cmd:' + cmd + ' -> ' + (res.ok ? 'ok' : 'fail')}}]);
+        if (!res.ok) alert(d.detail || '命令失败');
+        loadAgents();
+      }} catch (e) {{ alert('命令失败: ' + e); }}
+    }}
     async function loadAgents() {{
       try {{
         const res = await fetch('/workers');
         const d = await res.json();
-        document.getElementById('agents').innerHTML = '<h3>Agent 池</h3>' + d.workers.map(w =>
-          `<div>${{w.ready ? '🟢' : '🔴'}} <b>${{w.agent_id}}</b> ${{w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'}} ｜ 能力 ${{w.capabilities.join('/')}} ｜ 心跳 ${{w.seconds_since_heartbeat}}s${{w.fail_streak ? ' ｜ 失败 ' + w.fail_streak : ''}}${{w.quarantined_until ? ' ｜ 隔离中' : ''}}</div>`).join('');
+        document.getElementById('agents').innerHTML = '<h3>Agent 池（有 bridge_url 的可下发控制）</h3>' + d.workers.map(w => {{
+          const ctrls = w.bridge_url ? ['pause_claiming', 'resume_claiming', 'force_heartbeat', 'offline', 'reclaim'].map(c =>
+            `<button onclick="sendCmd('${{w.agent_id}}','${{c}}')" style="margin:2px 4px 2px 0;font-size:12px">${{c}}</button>`).join('') : '';
+          return `<div style="margin-bottom:6px">${{w.ready ? '🟢' : '🔴'}} <b>${{w.agent_id}}</b> ${{w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'}} ｜ 能力 ${{w.capabilities.join('/')}} ｜ 心跳 ${{w.seconds_since_heartbeat}}s${{w.fail_streak ? ' ｜ 失败 ' + w.fail_streak : ''}}${{w.quarantined_until ? ' ｜ 隔离中' : ''}}${{w.bridge_url ? ' ｜ bridge ' + w.bridge_url : ''}}${{w.last_receipt ? ' ｜ 回执 ' + (w.last_receipt.ok ? 'ok' : 'fail') : ''}}<div>${{ctrls}}</div></div>`;
+        }}).join('');
       }} catch (e) {{}}
     }}
     function connectSSE() {{
