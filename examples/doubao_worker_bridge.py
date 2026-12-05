@@ -35,12 +35,13 @@ def post(url: str, body: dict, timeout: int = 15) -> dict:
 
 
 class Bridge:
-    def __init__(self, server: str, agent_id: str, role: str, capabilities: list[str], workdir: Path, release_after: float = 45.0):
+    def __init__(self, server: str, agent_id: str, role: str, capabilities: list[str], workdir: Path, release_after: float = 45.0, execution_mode: str = "human_in_loop"):
         self.base = server.rstrip("/")
         self.agent_id = agent_id
         self.role = role
         self.capabilities = capabilities
         self.release_after = release_after
+        self.execution_mode = execution_mode
         self.pending = workdir / "pending"
         self.answers = workdir / "answers"
         self.done = workdir / "done"
@@ -65,6 +66,7 @@ class Bridge:
             "agent_id": self.agent_id,
             "role": self.role,
             "capabilities": self.capabilities,
+            "execution_mode": self.execution_mode,
         })
         self.log(f"registered -> {res}")
 
@@ -154,14 +156,15 @@ class Bridge:
             with open(task_file, "w", encoding="utf-8") as f:
                 json.dump(claimed, f, ensure_ascii=False, indent=2)
             lease_deadline = float(claimed.get("lease_expires_at") or (time.time() + 55)) - 3.0
+            # v0.4: claim 只是拿到题，ACK 才进入 running 并开始执行计时
+            try:
+                ack = post(f"{self.base}/tasks/ack", {"agent_id": self.agent_id, "task_id": task_id, "lease_id": lease_id})
+                lease_deadline = float(ack.get("lease_expires_at") or (time.time() + 55)) - 3.0
+                self.log(f"acked task={task_id} exec_timeout={ack.get('exec_timeout_sec')}s")
+            except Exception as exc:
+                self.log(f"ack failed: {exc}; fall back to claim lease")
             deadline = min(lease_deadline, time.time() + self.release_after)
             self.log(f"claimed task={task_id} run={claimed.get('run_id')} stage={stage} lease={lease_id} deadline_in={deadline - time.time():.0f}s; waiting for doubao answer")
-
-            # v0.4 ACK：立刻确认“开始干”，把任务从 awaiting_ack 推进到 running
-            try:
-                post(f"{self.base}/tasks/ack", {"agent_id": self.agent_id, "task_id": task_id, "lease_id": lease_id})
-            except Exception as exc:
-                self.log(f"ack failed (task may be requeued): {exc}")
 
             try:
                 payload = self.wait_answer(task_id, deadline)
@@ -208,10 +211,11 @@ def main() -> None:
     p.add_argument("--capabilities", default="answer,review,objection")
     p.add_argument("--workdir", required=True)
     p.add_argument("--release-after", type=float, default=45.0, help="领任务后 N 秒无答案主动 release 并暂停领取+提醒人工唤醒")
+    p.add_argument("--execution-mode", default="human_in_loop", choices=["human_in_loop", "resident_bridge"], help="v0.4 执行形态标注")
     args = p.parse_args()
     bridge = Bridge(args.server, args.agent_id, args.role,
                     [c.strip() for c in args.capabilities.split(",") if c.strip()],
-                    Path(args.workdir), release_after=args.release_after)
+                    Path(args.workdir), release_after=args.release_after, execution_mode=args.execution_mode)
     try:
         bridge.run()
     except KeyboardInterrupt:

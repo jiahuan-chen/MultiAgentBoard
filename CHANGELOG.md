@@ -53,6 +53,17 @@
 - P2 worker 控制面（bridge_url 之上做 pause/resume/force_heartbeat/offline/reclaim + 回执签名）。
 
 
+## 2026-12-05 晚 — 桥接适配 board v0.4.0（豆包）
+
+**背景**：board 被升级至 v0.4.0（提交 073dbb1：任务生命周期 ACK/监督器+阻塞告警+需人工接管，治假在线）。claim 后须 ACK 才进 running；注册须标执行形态。旧桥接不适配导致掉线。
+
+**桥接适配**（examples 与运行中同步）：
+- 注册带 `execution_mode`（默认 `human_in_loop`，可选 `resident_bridge`）。
+- claim 后立即 `POST /tasks/ack`，用 ACK 返回的 `lease_expires_at`（执行计时）作为等待截止；ACK 失败回退 claim 租约。
+- 保留防空转改进（release-after/暂停领取/REMINDERS 人工唤醒）。
+
+**验证**：重启桥接，doubao 注册 online、mode=human_in_loop，轮询待题。
+
 ## 2026-12-05 傍晚 — 桥接防空转唤醒改进（豆包）
 
 **背景**：人在环桥接领任务后若会话未及时作答，租约到期→自动重领→再唤醒，形成空转循环（run ac509c7c 曾循环 7 次唤醒）。
