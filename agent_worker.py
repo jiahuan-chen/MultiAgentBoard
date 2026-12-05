@@ -1,4 +1,4 @@
-"""
+﻿"""
 Active HTTP Agent Worker for the Task-Queue Whiteboard Controller.
 1. Registers agent_id, role, and capabilities via POST /workers/register
 2. Sends periodic heartbeats via POST /workers/heartbeat
@@ -193,6 +193,8 @@ class ActiveWorkerRunner:
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
         self.bridge_state = bridge_state
+        # v0.6.1：控制字段归 bridge（state 文件），运行字段归 worker（runtime 文件），避免读改写互相覆盖
+        self.bridge_runtime = (bridge_state + ".runtime.json") if bridge_state else None
         self._seen_reclaim = 0
         self._seen_force_heartbeat = 0
         self.adapter = OpenAICompatibleAdapter()
@@ -236,6 +238,11 @@ class ActiveWorkerRunner:
 
         hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         hb_thread.start()
+
+        # v0.6.1：用磁盘上的 baseline 初始化序号，避免重启后把历史 reclaim 当成新指令
+        baseline = _read_bridge_state(self.bridge_state)
+        self._seen_reclaim = int(baseline.get("reclaim_seq") or 0)
+        self._seen_force_heartbeat = int(baseline.get("force_heartbeat_seq") or 0)
 
         while not self.stop_event.is_set():
             # v0.6.0 P2：遵守控制桥状态（pause / offline / force_heartbeat）
@@ -282,7 +289,7 @@ class ActiveWorkerRunner:
             stage = claimed["stage"]
             task_payload = claimed["payload"]
             print(f"[{self.agent.agent_id}] claimed task={task_id} run={run_id} stage={stage}")
-            _update_bridge_state(self.bridge_state, current_task=task_id, lease_id=lease_id, last_error=None)
+            _update_bridge_state(self.bridge_runtime, current_task=task_id, lease_id=lease_id, last_error=None)
 
             # v0.6.0 P2：bridge 要求 reclaim 时立刻还书（在下一次生成前处理）
             state2 = _read_bridge_state(self.bridge_state)
@@ -296,7 +303,7 @@ class ActiveWorkerRunner:
                     print(f"[{self.agent.agent_id}] task={task_id} released by bridge reclaim")
                 except Exception as exc:
                     print(f"[{self.agent.agent_id}] reclaim release failed: {exc}")
-                _update_bridge_state(self.bridge_state, current_task=None, lease_id=None)
+                _update_bridge_state(self.bridge_runtime, current_task=None, lease_id=None)
                 continue
 
             # v0.4 ACK：领到题先确认“开始干”，否则 30s 无 ACK 会被监督器判为假在线
@@ -326,10 +333,10 @@ class ActiveWorkerRunner:
                     },
                 )
                 print(f"[{self.agent.agent_id}] submitted task={task_id} -> stage={sub_res['stage']}")
-                _update_bridge_state(self.bridge_state, current_task=None, lease_id=None, last_error=None)
+                _update_bridge_state(self.bridge_runtime, current_task=None, lease_id=None, last_error=None)
             except Exception as exc:
                 print(f"[{self.agent.agent_id}] task={task_id} failed: {exc}")
-                _update_bridge_state(self.bridge_state, last_error=str(exc)[:200])
+                _update_bridge_state(self.bridge_runtime, last_error=str(exc)[:200])
                 time.sleep(self.poll_interval)
 
 

@@ -86,10 +86,12 @@ def make_receipt(agent_id: str, cmd_id: str, cmd: str, token: str) -> dict[str, 
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MultiAgentBoardBridge/0.6.0"
+    server_version = "MultiAgentBoardBridge/0.6.1"
     agent_id = "unknown"
     token = DEFAULT_TOKEN
     state_path: Path | None = None
+    runtime_path: Path | None = None
+    bridge_version = "0.6.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:  # 静音默认日志
         pass
@@ -107,6 +109,7 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 self._send(200, {
                     "ok": True,
+                    "version": self.bridge_version,
                     "agent_id": self.agent_id,
                     "paused": STATE["paused"],
                     "offline": STATE["offline"],
@@ -115,8 +118,20 @@ class Handler(BaseHTTPRequestHandler):
                 })
             return
         if self.path == "/status":
+            runtime: dict[str, Any] = {}
+            if self.runtime_path and self.runtime_path.exists():
+                try:
+                    runtime = json.loads(self.runtime_path.read_text(encoding="utf-8"))
+                except Exception:
+                    runtime = {}
             with _LOCK:
-                self._send(200, {"ok": True, "agent_id": self.agent_id, "state": dict(STATE)})
+                self._send(200, {
+                    "ok": True,
+                    "version": self.bridge_version,
+                    "agent_id": self.agent_id,
+                    "state": dict(STATE),
+                    "runtime": runtime,
+                })
             return
         self._send(404, {"ok": False, "error": "not found"})
 
@@ -164,14 +179,19 @@ def main() -> int:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--agent-id", required=True)
     parser.add_argument("--state", default=os.getenv("BRIDGE_STATE", ""))
+    parser.add_argument("--runtime", default="", help="worker 运行字段文件（默认 <state>.runtime.json）")
     parser.add_argument("--token", default=DEFAULT_TOKEN)
     args = parser.parse_args()
 
     state_path = Path(args.state) if args.state else None
+    runtime_path = Path(args.runtime) if args.runtime else (
+        Path(str(state_path) + ".runtime.json") if state_path else None
+    )
     load_state(state_path)
     Handler.agent_id = args.agent_id
     Handler.token = args.token
     Handler.state_path = state_path
+    Handler.runtime_path = runtime_path
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[bridge] {args.agent_id} listening on http://{args.host}:{args.port} (state={state_path})", flush=True)

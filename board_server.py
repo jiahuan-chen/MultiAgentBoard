@@ -1,4 +1,4 @@
-"""
+﻿"""
 Task-Queue + Active-Worker Local Whiteboard Controller (FastAPI).
 Listens strictly on 127.0.0.1.
 
@@ -103,6 +103,17 @@ BRIDGE_TOKEN = os.getenv("BRIDGE_TOKEN", "local-bridge-token")  # board 与 work
 BRIDGE_TIMEOUT_SEC = float(os.getenv("BRIDGE_TIMEOUT_SEC", "5.0"))
 BRIDGE_COMMANDS = ("pause_claiming", "resume_claiming", "force_heartbeat", "offline", "reclaim", "status")
 
+# v0.6.1 修复项
+BRIDGE_PROBE_SEC = float(os.getenv("BRIDGE_PROBE_SEC", "5.0"))  # bridge health 探测周期
+ALLOW_UNSIGNED_RECEIPTS = os.getenv("ALLOW_UNSIGNED_RECEIPTS", "0") != "0"  # 默认强制回执签名
+RECEIPT_MAX_AGE_SEC = float(os.getenv("RECEIPT_MAX_AGE_SEC", "300"))  # 回执新鲜度窗口（防重放）
+HUMAN_WAIT_TIMEOUT_SEC = float(os.getenv("HUMAN_WAIT_TIMEOUT_SEC", "300"))  # human_in_loop 任务无人接的兜底
+COMMAND_CACHE_TTL_SEC = float(os.getenv("COMMAND_CACHE_TTL_SEC", "600"))  # cmd_id 幂等缓存
+try:
+    BUILD_HASH = hashlib.md5(Path(__file__).read_bytes()).hexdigest()[:12]
+except Exception:
+    BUILD_HASH = "unknown"
+
 
 # ---------------------------------------------------------------------------
 # Data Models
@@ -126,6 +137,10 @@ class WorkerInfo:
     quarantined_until: float | None = None
     last_stall_reason: str | None = None
     last_receipt: dict[str, Any] | None = None  # v0.6.0 P2 最近一次 bridge 回执
+    # v0.6.1：把 bridge 的 paused/offline 投影进 ready（避免“假在线”复辟）
+    bridge_ready: bool | None = None
+    bridge_checked_at: float | None = None
+    bridge_version: str | None = None
 
 
 @dataclass
@@ -298,6 +313,7 @@ class CreateRunRequest(BaseModel):
     min_participants: int = Field(default=3, ge=2, le=10)
     merger_id: str | None = "merger"
     quorum_timeout_sec: float = Field(default=30.0, gt=0)
+    # v0.6.1 deprecated：租约改由 ACK_TIMEOUT_SEC + EXEC_TIMEOUT_* 决定，此字段仅为兼容保留、不再生效
     task_lease_sec: float = Field(default=60.0, gt=0)
     rubric: list[str] = Field(default_factory=lambda: ["正确性", "完整性", "可执行性"])
     # v0.4.3 分级准入：为 true 时拒绝 human_in_loop 成员（要求真正无人值守）
@@ -311,7 +327,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.6.0"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.6.1"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -321,7 +337,8 @@ if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     }
 
 app = FastAPI(**_app_kwargs)
-_LOCK = threading.Lock()
+# v0.6.1：改 RLock —— _record_command 需要在持有 _LOCK 的校验分支里写审计（Lock 会自锁）
+_LOCK = threading.RLock()
 _WORKERS: dict[str, WorkerInfo] = {}
 _RUNS: dict[str, BoardRun] = {}
 
@@ -333,6 +350,8 @@ _LAUNCHED: dict[str, subprocess.Popen] = {}
 _NOTIFICATIONS: list[dict[str, Any]] = []
 # v0.6.0 P2 控制面审计（只追加）
 _COMMAND_AUDIT: list[dict[str, Any]] = []
+# v0.6.1 cmd_id 幂等缓存（防重复点击/网络重试重复执行）
+_COMMAND_CACHE: dict[str, dict[str, Any]] = {}
 # P3: 静态 worker 注册表文件
 REGISTRY_PATH = Path(os.getenv("WORKER_REGISTRY", str(Path(__file__).parent / "workers_registry.json")))
 
@@ -391,11 +410,13 @@ def _find_task(task_id: str) -> tuple[BoardRun | None, TaskItem | None]:
 
 
 def _worker_available(w: WorkerInfo | None, now: float | None = None) -> bool:
-    """心跳只证明连接在；还要在线且未被隔离，才允许派活。"""
+    """心跳只证明连接在；还要在线、未被隔离、bridge 未声明 paused/offline，才允许派活。"""
     ts = now if now is not None else time.time()
     if w is None or w.status != "online":
         return False
     if w.quarantined_until is not None and ts < w.quarantined_until:
+        return False
+    if w.bridge_ready is False:
         return False
     return True
 
@@ -878,6 +899,13 @@ def _sweep_expired(now: float | None = None) -> None:
                     if pref is not None and pref.execution_mode == "human_in_loop":
                         if not any(n.get("task_id") == task.task_id and n.get("needs_human") for n in _NOTIFICATIONS):
                             _notify_blocked(run, task, pref.agent_id, 0, "unclaimed_needs_human", needs_human=True)
+                        # v0.6.1 兜底：等人超过 HUMAN_WAIT_TIMEOUT_SEC 仍无人接 → 自动暂停，不再干等
+                        if run.stage != "paused" and (ts - task.pending_since) > HUMAN_WAIT_TIMEOUT_SEC:
+                            _pause_run(
+                                run,
+                                f"human_in_loop 成员 {pref.agent_id} 超过 {HUMAN_WAIT_TIMEOUT_SEC:.0f}s 未领取（stage={task.stage}）",
+                                ts,
+                            )
 
 
 def _reaper_loop() -> None:
@@ -888,6 +916,42 @@ def _reaper_loop() -> None:
 
 
 threading.Thread(target=_reaper_loop, daemon=True).start()
+
+
+def _bridge_probe_loop() -> None:
+    """v0.6.1：定期探测有 bridge_url 的 worker，把 paused/offline 投影进 ready。
+
+    探测失败（超时/拒绝）保持上次值，避免网络抖动把整池标红；只有明确 health 说
+    paused/offline 才置 bridge_ready=False。
+    """
+    while True:
+        time.sleep(BRIDGE_PROBE_SEC)
+        with _LOCK:
+            targets = [(w.agent_id, w.bridge_url) for w in _WORKERS.values() if w.bridge_url]
+        for aid, url in targets:
+            ready: bool | None = None
+            version: str | None = None
+            try:
+                with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=2) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                ready = not (bool(data.get("paused")) or bool(data.get("offline")))
+                version = data.get("version") or data.get("bridge_version")
+            except Exception:
+                ready = None
+            with _LOCK:
+                worker = _WORKERS.get(aid)
+                if worker is None:
+                    continue
+                changed = worker.bridge_ready != ready
+                worker.bridge_ready = ready
+                worker.bridge_checked_at = time.time()
+                if version:
+                    worker.bridge_version = str(version)
+                if changed:
+                    _gev("worker_bridge_health", agent=aid, ready=ready)
+
+
+threading.Thread(target=_bridge_probe_loop, daemon=True).start()
 
 
 def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bool:
@@ -1347,21 +1411,32 @@ def _bridge_post(bridge_url: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/workers/{agent_id}/command")
 def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
-    """v0.6.0 P2：把 pause/resume/force_heartbeat/offline/reclaim 下发给 worker 的本地 bridge。
+    """v0.6.0 P2 / v0.6.1：把控制指令下发给 worker 的本地 bridge。
 
-    安全：只接受 loopback bridge_url；共享 token；指令白名单；回执签名校验；全量审计。
+    安全：loopback only、共享 token、指令白名单、**回执签名必填 + 新鲜度检查**、全量审计、
+    `cmd_id` 幂等缓存（重复下发回放首次回执，不重复执行）。
     """
     cmd_id = req.cmd_id or uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        cached = _COMMAND_CACHE.get(cmd_id)
+        if cached is not None and now - cached["ts"] < COMMAND_CACHE_TTL_SEC:
+            return cached["response"]
     if req.cmd not in BRIDGE_COMMANDS:
+        _record_command(agent_id, req.cmd, cmd_id, False, {"error": "bad_cmd"})
         raise HTTPException(status_code=400, detail=f"cmd must be one of {list(BRIDGE_COMMANDS)}")
     with _LOCK:
         w = _WORKERS.get(agent_id)
         if not w:
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "unknown_worker"})
             raise HTTPException(status_code=404, detail="Worker not registered")
         bridge_url = w.bridge_url
+        bridge_version = w.bridge_version
         if not bridge_url:
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "no_bridge"})
             raise HTTPException(status_code=409, detail="worker has no bridge_url（human_in_loop 不可控）")
         if not _is_loopback_url(bridge_url):
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "non_loopback"})
             raise HTTPException(status_code=409, detail="bridge_url must be loopback (127.0.0.1/localhost)")
     payload = {"cmd_id": cmd_id, "agent_id": agent_id, "cmd": req.cmd, "params": req.params}
     try:
@@ -1374,7 +1449,12 @@ def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
         _record_command(agent_id, req.cmd, cmd_id, False, {"error": str(exc)[:300]})
         raise HTTPException(status_code=502, detail=f"bridge unreachable: {exc}")
     sig = receipt.get("sig")
-    if sig:
+    if not sig:
+        if not ALLOW_UNSIGNED_RECEIPTS:
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "missing_signature"})
+            raise HTTPException(status_code=502, detail="bridge receipt has no signature（v0.6.1 起必填）")
+        _gev("worker_command_unsigned", agent=agent_id, cmd=req.cmd, cmd_id=cmd_id)
+    else:
         expected = hmac.new(
             BRIDGE_TOKEN.encode("utf-8"),
             f"{agent_id}|{cmd_id}|{req.cmd}|{receipt.get('applied_at')}".encode("utf-8"),
@@ -1383,11 +1463,25 @@ def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
         if not hmac.compare_digest(str(sig), expected):
             _record_command(agent_id, req.cmd, cmd_id, False, {"error": "bad_signature"})
             raise HTTPException(status_code=502, detail="bad receipt signature")
+        applied_at = receipt.get("applied_at")
+        try:
+            stale = applied_at is None or abs(now - float(applied_at)) > RECEIPT_MAX_AGE_SEC
+        except (TypeError, ValueError):
+            stale = True
+        if stale:
+            _record_command(agent_id, req.cmd, cmd_id, False, {"error": "stale_receipt", "applied_at": applied_at})
+            raise HTTPException(status_code=502, detail="stale receipt (possible replay)")
     ok = bool(receipt.get("ok"))
+    response = {"ok": ok, "agent_id": agent_id, "cmd": req.cmd, "cmd_id": cmd_id, "receipt": receipt}
     _record_command(agent_id, req.cmd, cmd_id, ok, receipt)
     with _LOCK:
         w.last_receipt = receipt
-    return {"ok": ok, "agent_id": agent_id, "cmd": req.cmd, "cmd_id": cmd_id, "receipt": receipt}
+        _COMMAND_CACHE[cmd_id] = {"ts": now, "response": response}
+        if len(_COMMAND_CACHE) > 500:  # 简单修剪，防止无界增长
+            cutoff = now - COMMAND_CACHE_TTL_SEC
+            for key in [k for k, v in _COMMAND_CACHE.items() if v["ts"] < cutoff]:
+                _COMMAND_CACHE.pop(key, None)
+    return response
 
 
 @app.get("/workers/{agent_id}/commands")
@@ -1432,6 +1526,9 @@ def list_workers() -> dict[str, Any]:
                 "last_stall_reason": w.last_stall_reason,
                 "execution_mode": w.execution_mode,
                 "bridge_url": w.bridge_url,
+                "bridge_ready": w.bridge_ready,
+                "bridge_checked_at": w.bridge_checked_at,
+                "bridge_version": w.bridge_version,
                 "last_receipt": w.last_receipt,
                 "unattended": w.execution_mode == "resident_bridge",
                 "seconds_since_heartbeat": round(now - w.last_heartbeat, 2),
@@ -1841,7 +1938,8 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.6.0",
+            "version": "0.6.1",
+            "build": BUILD_HASH,
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
@@ -2186,11 +2284,8 @@ def submit_page() -> str:
       <label>集结超时（秒）</label>
       <input id="quorum_timeout_sec" type="number" value="60" min="1" />
     </div>
-    <div>
-      <label>任务租约（秒）</label>
-      <input id="task_lease_sec" type="number" value="120" min="5" />
-    </div>
   </div>
+  <p style="color:#666;font-size:12px;">任务租约已 deprecated（v0.6.1）：ACK 截止由 <code>ACK_TIMEOUT_SEC</code> 决定，执行超时按阶段 <code>EXEC_TIMEOUT_*</code> 配置，页面不再提供无效旋钮。</p>
   <label>合并 Agent ID（留空则自动匹配在线 merge 能力 Worker；2答题+1合并=3个Worker）</label>
   <input id="merger_id" value="" placeholder="留空自动匹配具备 merge 能力的在线 Worker" />
   <button id="submitBtn" onclick="submitRun()">发起讨论</button>
@@ -2245,7 +2340,6 @@ def submit_page() -> str:
         required_agents: document.getElementById('required_agents').value.split(',').map(s => s.trim()).filter(Boolean),
         min_participants: parseInt(document.getElementById('min_participants').value, 10),
         quorum_timeout_sec: parseFloat(document.getElementById('quorum_timeout_sec').value),
-        task_lease_sec: parseFloat(document.getElementById('task_lease_sec').value),
         merger_id: document.getElementById('merger_id').value.trim() || null
       };
       const res = await fetch('/runs', {
@@ -2311,7 +2405,7 @@ def result_page(run_id: str) -> str:
         }});
         const d = await res.json();
         appendEvents([{{ts: Date.now() / 1000, kind: 'cmd:' + cmd + ' -> ' + (res.ok ? 'ok' : 'fail')}}]);
-        if (!res.ok) alert(d.detail || '命令失败');
+        if (!res.ok) {{ const detail = d.detail; alert(Array.isArray(detail) ? JSON.stringify(detail) : (detail || '命令失败')); }}
         loadAgents();
       }} catch (e) {{ alert('命令失败: ' + e); }}
     }}

@@ -2,6 +2,59 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 深夜 — v0.6.1 按上一轮评审修「真 bug」
+
+上一轮 run `63b66b44`（评审 v0.6.0）确认的缺陷，逐条修复：
+
+### P0
+
+1. **控制面把「假在线」带回来**：board 现在每 `BRIDGE_PROBE_SEC`（默认 5s）探测有 `bridge_url` 的 worker 的
+   `/health`，把 `paused/offline` 投影进 `bridge_ready`；`_worker_available` 会把 `bridge_ready=False` 视为不可用。
+   探测失败保持上次值（避免网络抖动把整池标红），`/workers` 暴露 `bridge_ready/bridge_checked_at/bridge_version`。
+2. **重启后首笔领取必被 release**：`agent_worker.py` 启动时用磁盘上的 `reclaim_seq/force_heartbeat_seq` 初始化
+   `_seen_reclaim/_seen_force_heartbeat`，只响应启动后的变化；状态文件不存在时按 0 处理。
+3. **共享状态文件读改写竞争**：拆成两个文件——bridge 独占控制字段（`--state`），worker 只写运行字段
+   （默认 `<state>.runtime.json`），`control_bridge /status` 同时读两个文件回显；worker 不再覆盖控制指令。
+
+### P1
+
+4. **回执签名必填**：无 `sig` 直接 502（`ALLOW_UNSIGNED_RECEIPTS=1` 可临时放行并记 `worker_command_unsigned`）；
+   增加 `applied_at` 新鲜度检查（`RECEIPT_MAX_AGE_SEC`，默认 300s）防重放。
+5. **指令幂等**：`cmd_id` 缓存 `COMMAND_CACHE_TTL_SEC`（默认 600s），重复下发回放首次响应、不重复执行。
+6. **审计补全**：400（白名单）/404（未注册）/409（无 bridge、非 loopback）也写 `_COMMAND_AUDIT`。
+7. **human_in_loop 兜底**：任务 orphan 后超过 `HUMAN_WAIT_TIMEOUT_SEC`（默认 300s）仍无人领 → run 自动 `paused`
+   并发 level-3 通知，不再无限等待。
+8. **`task_lease_sec` 标 deprecated**：实际计时早已由 `ACK_TIMEOUT_SEC` + `EXEC_TIMEOUT_*` 决定；页面移除该输入框，
+   API 保留字段仅为兼容并在 schema 注释里标注。
+
+### P2
+
+9. **`/health` 增加 `build`**：源码 md5 前 12 位，用来判断「跑着的服务是不是磁盘这份代码」。
+10. **前端 422 提示**：`detail` 是数组时 `JSON.stringify`，不再弹 `[object Object]`。
+
+### 测试过程中额外发现并修掉的 bug
+
+- `worker_command` 的 404/409 分支在持有 `_LOCK` 时调用 `_record_command`，而 `_record_command` 又会取同一把
+  `threading.Lock` → **死锁**（表现为 `/workers/{id}/command` 请求 5s 超时）。已把 `_LOCK` 改为 `RLock` 并注释原因。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V061_BUILD_HASH: <12 位>
+V061_SIGNATURE_REQUIRED: YES
+V061_CMD_IDEMPOTENT: YES (reclaim_seq=1)
+V061_BRIDGE_READY_PROJECTION: YES
+```
+
+### 仍未做
+
+- 落库持久化（`_RUNS/_WORKERS/_NOTIFICATIONS/_COMMAND_AUDIT` 仍内存态）
+- SSE 单 poller + `asyncio.Queue` 广播（当前每客户端一线程）
+- board 写端点统一鉴权（`X-Board-Token`）、质量闸门语义化、confidence 与补轮解耦
+
+
 ## 2026-12-05 晚 — v0.6.0 P2：worker 控制面（bridge 指令 / 回执签名 / 审计）
 
 对应终稿第七节「P2 控制面」：只对常驻脚本型 worker 生效，对话型 agent 仍不可控。

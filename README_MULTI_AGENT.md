@@ -40,18 +40,19 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?, tokens?}`：幂等键同 key 重复提交回放首次结果；`awaiting_ack` 提交视为隐式 ACK；answering 阶段过短（<`MIN_ANSWER_CHARS`，默认 10）或与同 run 重复会被质量闸门 422，累计 2 次转 stall；`tokens` 可选上报消耗
 - `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期 ACK 截止/执行租约，不限次数
 - `POST /tasks/release` `{agent_id, task_id, lease_id}`：P0 主动放弃已领任务立即回池，不必等租约到期
-- `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[], require_unattended?, max_wall_sec?, max_tokens?}`：`require_unattended=true` 时 human_in_loop 成员会被拒绝并点名（v0.4.3）；预算默认 `RUN_MAX_WALL_SEC=7200` 秒 / `RUN_MAX_TOKENS=2000000`，超限自动暂停并告警（v0.4.4）
+- `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[], require_unattended?, max_wall_sec?, max_tokens?}`：`require_unattended=true` 时 human_in_loop 成员会被拒绝并点名（v0.4.3）；预算默认 `RUN_MAX_WALL_SEC=7200` 秒 / `RUN_MAX_TOKENS=2000000`，超限自动暂停并告警（v0.4.4）；**`task_lease_sec` 自 v0.6.1 deprecated、不再生效**（计时由 `ACK_TIMEOUT_SEC` + `EXEC_TIMEOUT_*` 决定），仅为兼容保留
 - `POST /runs/{run_id}/kill` `{reason?}`：kill switch，立即终止 run（未完成任务标 dropped、状态 failed、相关通知消解）
 - `POST /runs/{run_id}/resume`：恢复被阻塞暂停的 run（重置 blocked 任务、解除相关隔离）
-- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`（含 lease_expires_at/ack_deadline/attempts/content_len/blocked_tasks/current_turn/current_blocker/require_unattended）、`GET /workers`（含 ready/quarantined/execution_mode）、`GET /health`
+- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`（含 lease_expires_at/ack_deadline/attempts/content_len/blocked_tasks/current_turn/current_blocker/require_unattended）、`GET /workers`（含 ready/quarantined/execution_mode/bridge_ready/bridge_version）、`GET /health`（含 `version` 与源码 `build` 哈希，可判断跑着的服务是不是磁盘这份代码）
 - **作答期隐藏正文**（v0.4.3）：`waiting_quorum/answering` 阶段 `answers[].content=null`、`hidden=true`，只给 `content_len`；进入 `reviewing` 自动解密全文（防止后答者被锚定）
 - `POST /tasks/submit`（merging）会校验 `confidence` 上限：`0.95 - 0.05×unresolved 数 - (评审密度<2 ? 0.10 : 0)`，超出会被夹到上限并记 `confidence_clamped`
 - `GET /runs/{id}/events`、`GET /events`：P0 append-only 事件流水（run 级 / 全局 worker 生命周期）
 - `GET /runs/{id}/stream`（SSE，v0.5.0）：`snapshot` 事件推 run 快照（变化才推）、`events` 推增量事件、`gone` 表示 run 不存在；空闲每 15s 发 keep-alive
 - `GET /notifications/stream`（SSE，v0.5.0）：未读通知变化时推 `notifications` 事件
-- `POST /workers/{agent_id}/command` `{cmd, cmd_id?, params?}`（v0.6.0 P2）：向 worker 的本地 bridge 下发
+- `POST /workers/{agent_id}/command` `{cmd, cmd_id?, params?}`（v0.6.0 P2 / v0.6.1 加固）：向 worker 的本地 bridge 下发
   `pause_claiming / resume_claiming / force_heartbeat / offline / reclaim / status`；
-  仅允许 loopback `bridge_url`，需 `X-Bridge-Token`，回执用 HMAC 校验，全部记审计
+  仅允许 loopback `bridge_url`，需 `X-Bridge-Token`；**回执签名必填**并校验 `applied_at` 新鲜度（`RECEIPT_MAX_AGE_SEC`，默认 300s）；
+  `cmd_id` 在 `COMMAND_CACHE_TTL_SEC`（默认 600s）内幂等回放；400/404/409 也写审计
 - `GET /workers/{agent_id}/commands`：指令审计；`GET /workers/{agent_id}/bridge`：bridge 健康探测
 
 ## worker 控制面（P2）
@@ -62,8 +63,9 @@ board  --POST /workers/{id}/command-->  bridge(127.0.0.1:8901)  --state 文件--
 
 ```powershell
 # 1) worker 侧起控制桥（与 board 用同一个 BRIDGE_TOKEN）
+#    控制字段写 --state；worker 运行字段写 <state>.runtime.json（v0.6.1 起拆分，避免读改写互相覆盖）
 python examples\control_bridge.py --port 8901 --agent-id workbuddy_main --state .\state\wb.json
-# 2) worker 带上共享状态文件
+# 2) worker 带上共享状态文件（读控制、写 runtime）
 python agent_worker.py --server http://127.0.0.1:8765 --bridge-state .\state\wb.json
 # 3) 注册时给出 bridge_url
 #    POST /workers/workbuddy_main/mode {"execution_mode":"resident_bridge","bridge_url":"http://127.0.0.1:8901"}

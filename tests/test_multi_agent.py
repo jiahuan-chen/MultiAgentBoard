@@ -8,11 +8,13 @@
 
 运行：python tests/test_multi_agent.py
 """
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -483,6 +485,80 @@ def main() -> None:
         badurl_code, _ = req_json("POST", "/workers/bw_bad/command", {"cmd": "status"})
         assert badurl_code == 409, badurl_code
         print("V060_CONTROL_PLANE: YES (pause applied, receipt signed, audit, non-loopback rejected)")
+
+        # 5.10 v0.6.1：回执签名必填 / cmd_id 幂等 / bridge 健康投影 / 构建自证
+        _, health2 = req_json("GET", "/health")
+        assert len(health2.get("build", "")) == 12, health2
+        print("V061_BUILD_HASH:", health2["build"])
+
+        class _UnsignedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: D401
+                pass
+
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = json.dumps({"ok": True, "agent_id": "bw_unsigned", "cmd": "status", "applied_at": time.time()}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        unsigned = http.server.ThreadingHTTPServer(("127.0.0.1", 8981), _UnsignedHandler)
+        threading.Thread(target=unsigned.serve_forever, daemon=True).start()
+        register("bw_unsigned", ["answer"])
+        req_json("POST", "/workers/bw_unsigned/mode", {"execution_mode": "resident_bridge", "bridge_url": "http://127.0.0.1:8981"})
+        uns_code, uns_body = req_json("POST", "/workers/bw_unsigned/command", {"cmd": "status"})
+        assert uns_code == 502 and "signature" in json.dumps(uns_body, ensure_ascii=False), (uns_code, uns_body)
+        print("V061_SIGNATURE_REQUIRED: YES")
+
+        bridge2 = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "examples" / "control_bridge.py"),
+             "--port", "8978", "--agent-id", "bw2",
+             "--state", str(tmp_root / "bridge2.json"), "--token", "test-token"],
+            cwd=str(PROJECT_ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        bridges.append(bridge2)
+        for _ in range(25):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8978/health", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.2)
+        register("bw2", ["answer"])
+        req_json("POST", "/workers/bw2/mode", {"execution_mode": "resident_bridge", "bridge_url": "http://127.0.0.1:8978"})
+        same_id = "fixed-" + uuid.uuid4().hex[:6]
+        c1, r1 = req_json("POST", "/workers/bw2/command", {"cmd": "reclaim", "cmd_id": same_id})
+        c2, r2 = req_json("POST", "/workers/bw2/command", {"cmd": "reclaim", "cmd_id": same_id})
+        assert c1 == 200 and c2 == 200 and r1["cmd_id"] == r2["cmd_id"], (r1, r2)
+        with urllib.request.urlopen("http://127.0.0.1:8978/status", timeout=2) as r:
+            bstate = json.loads(r.read().decode())
+        assert bstate["state"]["reclaim_seq"] == 1, bstate
+        print("V061_CMD_IDEMPOTENT: YES (reclaim_seq=1)")
+
+        req_json("POST", "/workers/bw2/command", {"cmd": "offline"})
+        deadline = time.time() + 12
+        w2 = {}
+        while time.time() < deadline:
+            _, wl = req_json("GET", "/workers")
+            w2 = next(w for w in wl["workers"] if w["agent_id"] == "bw2")
+            if w2.get("ready") is False:
+                break
+            time.sleep(0.5)
+        assert w2.get("ready") is False, w2
+        req_json("POST", "/workers/bw2/command", {"cmd": "resume_claiming"})
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            _, wl = req_json("GET", "/workers")
+            w2 = next(w for w in wl["workers"] if w["agent_id"] == "bw2")
+            if w2.get("ready") is True:
+                break
+            time.sleep(0.5)
+        assert w2.get("ready") is True, w2
+        print("V061_BRIDGE_READY_PROJECTION: YES")
+        unsigned.shutdown()
 
         # 5.9b SSE 推送（run 快照 + 通知流）
         _, srun2 = req_json("POST", "/runs", {

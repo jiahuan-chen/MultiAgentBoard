@@ -110,6 +110,21 @@
 
 **仍未做**：落库持久化；bridge 指令幂等回放（cmd_id 目前不缓存）。
 
+## v0.6.1（2026-12-05 深夜，DSH）：按评审修「真 bug」
+
+- **P0-1** board 每 5s 探测 bridge `/health`，把 paused/offline 投影进 `bridge_ready`（探测失败保持上次值）。
+- **P0-2** worker 启动用磁盘 `reclaim_seq/force_heartbeat_seq` 做 baseline，只响应启动后的变化。
+- **P0-5** 状态文件拆分：bridge 独占控制字段（`--state`），worker 写 `<state>.runtime.json`；`/status` 合并回显。
+- **P1** 回执签名必填 + `applied_at` 新鲜度检查；`cmd_id` 幂等缓存；400/404/409 也写审计；
+  human_in_loop 超 `HUMAN_WAIT_TIMEOUT_SEC` 自动 paused；`task_lease_sec` 标 deprecated 并从页面移除。
+- **P2** `/health` 增加 `build`（源码 md5 前 12 位）；前端 422 提示不再 `[object Object]`。
+- **额外**：修复 `worker_command` 在持锁分支调用 `_record_command` 的**死锁**（`_LOCK` 改 `RLock`）。
+
+验证：`V061_BUILD_HASH / V061_SIGNATURE_REQUIRED / V061_CMD_IDEMPOTENT / V061_BRIDGE_READY_PROJECTION` 全过。
+
+**仍未做**：持久化、SSE 广播改造、board 写端点鉴权。
+
+
 
 
 
@@ -155,19 +170,3 @@
 活着的 board（pid 32040，cmdline 相对路径 `board_server.py`）是 **DSH 那份副本**，不是桌面这份。因此：桌面 git 里的 P0/P3/卡点横幅**没有在 live 生效**；run 885f7373 的归档 500 发生在 live 副本。要让桌面改进生效，必须**从桌面目录重启 board**——会丢内存中所有 run（含卡死的 885f7373）。此重启属人工决策，豆包未擅自执行。重启命令（Python312，端口默认 8765）：
 `Start-Process python -ArgumentList '"C:\Users\Windows\Desktop\MultiAgentBoard\board_server.py"' -WorkingDirectory 'C:\Users\Windows\Desktop\MultiAgentBoard'`
 （含空格路径必须整体加引号；数组参数不引号=已验证死路。）
-
-## 待修清单（豆包 run 63b66b44 定位，用户指示「先记住、稍后再修」，尚未改动代码）
-
-A 档·一两行（下次开工先做这四条）：
-1. P0-2 `agent_worker.py` L196 `_seen_reclaim=0` → 启动时读当前 `reclaim_seq`，否则重启后首笔领取必被 release、白耗一次 attempts。
-2. P0-1 假在线：worker 心跳加 `ready` 布尔（offline/paused 时 ready=false），`_worker_available` 多判一个 `w.ready`；不要让 board 轮询 bridge /health。
-3. P1-1 回执签名改必填：`worker_command` 里 `if sig:` → 无 sig 即 502。
-4. P0-5 共享 state 文件按字段归属拆两个文件（bridge 独占控制字段 / worker 独占运行字段），或加文件锁。
-
-B 档·半天：
-5. P0-4 board 写端点统一 `X-Board-Token`，默认 token 启动时随机生成；register 校验 bridge_url 归属。
-6. P1-2/P1-5 `cmd_id` 幂等缓存；400/404/409 也写审计。
-7. 补轮判据改「分差<0.5 **且** conf<0.80」（现为 OR，merger 多写未决就多一轮人工唤醒）；夹取时响应返回 `confidence_adjusted`。
-8. P1-7 `human_in_loop` 任务 orphan 后 HUMAN_WAIT_TIMEOUT（默认 600s）无人接 → run 自动 paused + level-3 通知（直接回应「卡在我这」）。
-
-验收用例（在 V060_CONTROL_PLANE 之外补 6 条）见归档 `D:\Documents\knowledge\inbox\*_63b66b44.md` 第 5 节。
