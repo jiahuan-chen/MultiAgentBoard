@@ -174,7 +174,7 @@ def main() -> None:
         req_json("POST", "/tasks/submit", {"agent_id": "w_backup", "task_id": cb["task_id"], "lease_id": cb["lease_id"], "payload": {"content": "ans backup"}})
         for aid in ("w2", "w3"):
             _, c = req_json("POST", "/tasks/claim", {"agent_id": aid, "run_id": lrun_id})
-            req_json("POST", "/tasks/submit", {"agent_id": aid, "task_id": c["task_id"], "lease_id": c["lease_id"], "payload": {"content": f"ans {aid}"}})
+            req_json("POST", "/tasks/submit", {"agent_id": aid, "task_id": c["task_id"], "lease_id": c["lease_id"], "payload": {"content": f"answer from {aid}"}})
         _, rev_run = req_json("GET", f"/runs/{lrun_id}")
         assert rev_run["stage"] == "reviewing", rev_run
         assert all(a["agent_id"] is None for a in rev_run["answers"]), "Author leaked!"
@@ -190,8 +190,8 @@ def main() -> None:
             "merger_id": "sm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
         })
         sid = srun["run_id"]
-        answer(sid, "s1", "ans s1")
-        answer(sid, "s2", "ans s2")
+        answer(sid, "s1", "answer from s1")
+        answer(sid, "s2", "answer from s2")
         review(sid, "s1", 8.2)  # 评 s2 的答案
         review(sid, "s2", 8.0)  # 评 s1 的答案 → 分差 0.2
         merge(sid, "sm", 0.9, ["争议点X"])
@@ -225,8 +225,8 @@ def main() -> None:
             "merger_id": "idle_merger", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
         })
         oid = orun["run_id"]
-        answer(oid, "o1", "ans o1")
-        answer(oid, "o2", "ans o2")
+        answer(oid, "o1", "answer from o1")
+        answer(oid, "o2", "answer from o2")
         review(oid, "o1", 9.0)
         review(oid, "o2", 6.0)  # 分差 3 ≥0.5，不触发补轮
         time.sleep(2.5)  # 超过 ORPHAN_AFTER_SEC=2.0
@@ -264,7 +264,7 @@ def main() -> None:
         assert vc["has_task"] and vc["status"] == "awaiting_ack", vc
         _, vack = req_json("POST", "/tasks/ack", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"]})
         assert vack["ok"] and vack["status"] == "running", vack
-        _, vsub = req_json("POST", "/tasks/submit", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"], "payload": {"content": "v1 answer"}})
+        _, vsub = req_json("POST", "/tasks/submit", {"agent_id": "v1", "task_id": vc["task_id"], "lease_id": vc["lease_id"], "payload": {"content": "v1 answer text"}})
         assert vsub["ok"], vsub
         print("V04_ACK_LIFECYCLE: YES (awaiting_ack -> running -> completed)")
         _, vt = req_json("GET", f"/runs/{vid}")
@@ -294,6 +294,7 @@ def main() -> None:
         assert ntf["unacked"] >= 1, ntf
         n0 = ntf["items"][-1]
         assert n0["agent_id"] == "v2" and n0["stage"] == "answering" and n0["retries"] == 2, ntf
+        assert n0.get("level") == 2 and n0.get("needs_human") is False, n0  # 常驻桥重试耗尽 = level 2
         print("V04_NOTIFICATION:", n0["message"])
 
         _, wl = req_json("GET", "/workers")
@@ -332,12 +333,12 @@ def main() -> None:
             "merger_id": "qm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
         })
         qid = qrun["run_id"]
-        answer(qid, "q1", "q1 的答案内容")
+        answer(qid, "q1", "q1 的答案内容（足够长）")
         _, qr1 = req_json("GET", f"/runs/{qid}")
         a0 = qr1["answers"][0]
         assert a0["hidden"] is True and a0["content"] is None and a0["content_len"] > 0, a0
         print("V043_ANSWERING_CONTENT_HIDDEN: YES (len=%d)" % a0["content_len"])
-        answer(qid, "q2", "q2 的答案内容")
+        answer(qid, "q2", "q2 的答案内容（足够长）")
         review(qid, "q1", 8.0)
         review(qid, "q2", 9.0)
         _, qr2 = req_json("GET", f"/runs/{qid}")
@@ -372,6 +373,80 @@ def main() -> None:
         assert "human_in_loop" in (ur.get("error") or ""), ur
         print("V043_UNATTENDED_GATE: YES ->", (ur["error"] or "")[:70])
 
+        # 5.8 v0.4.4：质量闸门 / rank 可选 / 预算暂停 / kill switch
+        for aid in ("g1", "g2"):
+            register(aid, ["answer", "review", "objection"])
+        register("gm", ["merge"])
+        _, grun = req_json("POST", "/runs", {
+            "question": "v044 quality gate",
+            "required_agents": ["g1", "g2"], "min_participants": 2,
+            "merger_id": "gm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        gid = grun["run_id"]
+        _, gc = req_json("POST", "/tasks/claim", {"agent_id": "g1", "run_id": gid})
+        short_code, short_body = req_json("POST", "/tasks/submit", {
+            "agent_id": "g1", "task_id": gc["task_id"], "lease_id": gc["lease_id"],
+            "payload": {"content": "太短"},
+        })
+        assert short_code == 422 and "质量闸门" in json.dumps(short_body, ensure_ascii=False), (short_code, short_body)
+        ok_code, _ = req_json("POST", "/tasks/submit", {
+            "agent_id": "g1", "task_id": gc["task_id"], "lease_id": gc["lease_id"],
+            "payload": {"content": "这是 g1 的合格答案，长度足够。"},
+        })
+        assert ok_code == 200, ok_code
+        _, gc2 = req_json("POST", "/tasks/claim", {"agent_id": "g2", "run_id": gid})
+        dup_code, dup_body = req_json("POST", "/tasks/submit", {
+            "agent_id": "g2", "task_id": gc2["task_id"], "lease_id": gc2["lease_id"],
+            "payload": {"content": "这是 g1 的合格答案，长度足够。"},
+        })
+        assert dup_code == 422 and "重复" in json.dumps(dup_body, ensure_ascii=False), (dup_code, dup_body)
+        req_json("POST", "/tasks/submit", {
+            "agent_id": "g2", "task_id": gc2["task_id"], "lease_id": gc2["lease_id"],
+            "payload": {"content": "这是 g2 的另一份合格答案。"},
+        })
+        print("V044_QUALITY_GATE: YES (short/duplicate rejected)")
+
+        # rank 可选：不传 rank 也能交卷，记为 0
+        _, rc_ = req_json("POST", "/tasks/claim", {"agent_id": "g1", "run_id": gid})
+        assert rc_["has_task"] and rc_["stage"] == "reviewing", rc_
+        _, rsub = req_json("POST", "/tasks/submit", {
+            "agent_id": "g1", "task_id": rc_["task_id"], "lease_id": rc_["lease_id"],
+            "payload": {"scores": {"正确性": 8, "完整性": 8, "可执行性": 8}, "weaknesses": [], "suggestions": []},
+        })
+        assert rsub["ok"], rsub
+        _, gr = req_json("GET", f"/runs/{gid}")
+        assert any(r["rank"] == 0 for r in gr["reviews"]), gr["reviews"]
+        print("V044_RANK_OPTIONAL: YES (rank=0 recorded)")
+
+        # 预算：max_wall_sec=1 的 run 会被自动暂停 + 预算通知
+        _, brun = req_json("POST", "/runs", {
+            "question": "v044 budget pause",
+            "required_agents": ["g1", "g2"], "min_participants": 2,
+            "merger_id": "gm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+            "max_wall_sec": 1.0,
+        })
+        bid = brun["run_id"]
+        time.sleep(1.8)
+        _, bst = req_json("GET", f"/runs/{bid}")
+        assert bst["stage"] == "paused" and "预算" in (bst["paused_reason"] or ""), bst
+        _, bntf = req_json("GET", "/notifications")
+        assert any(n["kind"] == "budget" for n in bntf["items"]), bntf
+        print("V044_BUDGET_PAUSE: YES ->", (bst["paused_reason"] or "")[:48])
+
+        # kill switch
+        _, krun = req_json("POST", "/runs", {
+            "question": "v044 kill switch",
+            "required_agents": ["g1", "g2"], "min_participants": 2,
+            "merger_id": "gm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        kid = krun["run_id"]
+        _, kres = req_json("POST", f"/runs/{kid}/kill", {"reason": "test kill"})
+        assert kres["ok"] and kres["stage"] == "failed", kres
+        _, kst = req_json("GET", f"/runs/{kid}")
+        assert "killed" in (kst["error"] or ""), kst
+        assert all(t["status"] in ("dropped", "completed") for t in kst["tasks"]), kst["tasks"]
+        print("V044_KILL_SWITCH: YES")
+
         # 5.6 v0.4「需人工接管」模式：超时不重试，直接 blocked + needs_human 通知；长轮询
         register("h1", ["answer", "review", "objection"])
         req_json("POST", "/workers/h1/mode", {"execution_mode": "human_in_loop"})
@@ -393,6 +468,7 @@ def main() -> None:
         _, hn = req_json("GET", "/notifications?unacked_only=true")
         hn0 = next(n for n in hn["items"] if n["agent_id"] == "h1")
         assert hn0["needs_human"] is True and hn0["action"] == "takeover", hn0
+        assert hn0.get("level") == 3, hn0  # 需人工接管 = level 3
         print("V04_HUMAN_TAKEOVER:", hn0["message"])
 
         # 长轮询：merge 能力探针无任务时应阻塞 ~1.2s 再返回
@@ -457,16 +533,16 @@ def main() -> None:
         assert rc2["has_task"] and rc2["task_id"] == rc["task_id"] and rc2["lease_id"] != rc["lease_id"], rc2
         print("P0_RELEASE_AND_RECLAIM: YES")
         key = "idem-" + uuid.uuid4().hex[:8]
-        _, s1 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "ans r1"}, "idempotency_key": key})
+        _, s1 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "answer from r1"}, "idempotency_key": key})
         assert s1["ok"], s1
-        _, s2 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "ans r1"}, "idempotency_key": key})
+        _, s2 = req_json("POST", "/tasks/submit", {"agent_id": "r1", "task_id": rc2["task_id"], "lease_id": rc2["lease_id"], "payload": {"content": "answer from r1"}, "idempotency_key": key})
         assert s2["ok"], s2
         _, pr = req_json("GET", f"/runs/{pid}")
         assert len(pr["answers"]) == 1, pr["answers"]
         print("P0_IDEMPOTENT_SUBMIT: YES (answers=1 after retry)")
         t0 = next(t for t in pr["tasks"] if t["task_id"] == rc2["task_id"])
         assert t0["lease_expires_at"] is not None and t0["attempts"] >= 1, t0
-        assert pr["answers"][0]["content_len"] == len("ans r1"), pr["answers"]
+        assert pr["answers"][0]["content_len"] == len("answer from r1"), pr["answers"]
         print("P0_LEASE_SERIALIZED: YES")
         _, ev = req_json("GET", f"/runs/{pid}/events")
         kinds = {e["kind"] for e in ev["events"]}

@@ -2,6 +2,56 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 晚 — v0.4.4 质量闸门 / 预算与 kill switch / 通知梯度 / rank 语义
+
+对应上一轮终稿第六节「自主化后的新风险」与第八节「rank 字段语义」；预算按用户要求先给宽松默认。
+
+### 1. 答案质量闸门（防「假在线」升级成「假答案」）
+
+`submit`（answering）现在会拦：
+- **过短**：`len(content) < MIN_ANSWER_CHARS`（默认 10，可调）→ 422；
+- **重复**：与同 run 已提交答案归一化后完全相同 → 422。
+
+被拒会记 `answer_rejected` 事件并累加 `quality_rejects`；同一任务累计 `QUALITY_REJECT_LIMIT`（默认 2）次后自动进入
+stall 流程（重试 → 阻塞 → 告警/暂停），不再让空答/复读刷满 quorum。
+
+### 2. run 级预算 + kill switch（默认宽松）
+
+- 预算：`max_wall_sec`（默认 `RUN_MAX_WALL_SEC=7200` 秒 = 2 小时）与 `max_tokens`（默认 `RUN_MAX_TOKENS=2000000`）；
+  创建 run 可覆盖；客户端可在 submit payload 里带 `tokens` 上报消耗（不带按 0 计）。
+- 超预算：监督器自动 `paused`，写 `paused_reason=预算超限…`，发一条 `kind=budget` 的 level-3 通知。
+- kill switch：`POST /runs/{id}/kill` 立即终止（未完成任务标 `dropped`，状态 `failed`，`error=killed: ...`，相关通知自动消解）；
+  页面在预算卡片上提供「强制终止 run」按钮。
+
+### 3. 通知 cool-down 梯度
+
+- 新增 `level`：1=等待重试、2=阻塞、3=需人工/预算；
+- 同任务同等级在 `NOTIFY_COOLDOWN_SEC`（默认 120s）内不重复打扰；**等级升高立即再报**（重试→阻塞→人工）；
+- 与既有去重、任务完成自动 ack 叠加，避免通知风暴。
+
+### 4. rank 语义
+
+- `reviewing` 提交时 `rank` 改为**可选**：不传则记 0 并记 `rank_missing` 事件（单份答案评审无法横向排序，不伪造名次）；
+- `README` 注明：要么留空，要么等全量匿名答案可见时统一排序。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V044_QUALITY_GATE: YES (short/duplicate rejected)
+V044_RANK_OPTIONAL: YES (rank=0 recorded)
+V044_BUDGET_PAUSE: YES -> 预算超限：wall-clock 1s > 1s
+V044_KILL_SWITCH: YES
+```
+
+### 仍未做
+
+- SSE / 富前端（事件流实时推送）
+- P2 worker 控制面（bridge_url + pause/resume/offline/reclaim + 回执签名）
+- 落库持久化（`_RUNS` 仍内存态）
+
+
 ## 2026-12-05 晚 — v0.4.3 按上一轮终稿建议补的四处（盲评隔离 / 置信度 / 准入 / 通知卫生）
 
 **依据**：上一轮白板终稿（run `885f7373`，归档 `inbox/20261205_183024-885f7373.md`）第四节「自愈阶梯与两处现成缺陷」、

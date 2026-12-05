@@ -77,6 +77,19 @@
 
 **仍没做**：答案质量闸门、run 级 token/时间预算与 kill switch、通知 cool-down 梯度、rank 语义。这四项是下一轮候选。
 
+## v0.4.4（2026-12-05 晚，DSH）：质量闸门 / 预算与 kill switch / 通知梯度 / rank
+
+按 v0.4.3 的「仍未做」清单一次补齐：
+
+1. **质量闸门**：answering 提交 `< MIN_ANSWER_CHARS`（默认 10）或与同 run 已有答案重复 → 422；累计 2 次转 stall（重试→阻塞→告警）。
+2. **预算**：`max_wall_sec`（默认 7200s）、`max_tokens`（默认 2,000,000，客户端可选上报 `tokens`）；超限自动 `paused` + `kind=budget` level-3 通知。
+3. **kill switch**：`POST /runs/{id}/kill`，任务标 dropped、状态 failed、通知自动消解；页面预算卡片带「强制终止 run」。
+4. **通知梯度**：`level` 1/2/3 + `NOTIFY_COOLDOWN_SEC`（120s），同等级冷却、等级升高立即再报。
+5. **rank 可选**：不传记 0 并记 `rank_missing`，不伪造名次。
+
+**仍未做**：SSE/富前端、P2 worker 控制面（bridge_url 控制端点 + 回执签名）、落库持久化。
+
+
 
 ## v0.4.0（2026-12-05 傍晚，DSH）：治“假在线”
 

@@ -45,6 +45,7 @@ import inspect
 import json
 import os
 import random
+import re
 import string
 import subprocess
 import threading
@@ -85,6 +86,13 @@ MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "2"))  # 最多重试 2 次
 QUARANTINE_FAIL_THRESHOLD = int(os.getenv("QUARANTINE_FAIL_THRESHOLD", str(MAX_TASK_RETRIES + 1)))
 QUARANTINE_SEC = float(os.getenv("QUARANTINE_SEC", "300.0"))  # 隔离时长
 DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1") != "0"  # 桌面通知开关
+
+# v0.4.4 质量闸门 / 预算 / 通知梯度
+MIN_ANSWER_CHARS = int(os.getenv("MIN_ANSWER_CHARS", "10"))  # 作答最短字符数（防空答/敷衍）
+QUALITY_REJECT_LIMIT = int(os.getenv("QUALITY_REJECT_LIMIT", "2"))  # 同一任务累计被质量闸门拒几次后走 stall 流程
+RUN_MAX_WALL_SEC = float(os.getenv("RUN_MAX_WALL_SEC", "7200"))  # run 级 wall-clock 预算（默认 2 小时，宽松）
+RUN_MAX_TOKENS = int(os.getenv("RUN_MAX_TOKENS", "2000000"))  # run 级 token 预算（客户端可选上报）
+NOTIFY_COOLDOWN_SEC = float(os.getenv("NOTIFY_COOLDOWN_SEC", "120"))  # 同任务同等级通知冷却
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +140,7 @@ class TaskItem:
     supplement: bool = False
     blocked_at: float | None = None
     blocked_reason: str | None = None
+    quality_rejects: int = 0  # v0.4.4 质量闸门拒绝次数
 
 
 @dataclass
@@ -179,6 +188,13 @@ class BoardRun:
     supplement_answer_ids: list[str] = field(default_factory=list)
     # v0.4.3 分级准入：true 时拒绝 human_in_loop 成员
     require_unattended: bool = False
+    # v0.4.4 预算与 kill switch
+    max_wall_sec: float = 0.0  # 0 表示用环境变量默认
+    max_tokens: int = 0  # 0 表示用环境变量默认
+    tokens_used: int = 0
+    killed: bool = False
+    budget_paused: bool = False
+    started_at: float = field(default_factory=time.time)
     # v0.4 阻塞/降级留痕
     paused_reason: str | None = None
     paused_stage: str | None = None
@@ -213,6 +229,10 @@ class ClaimTaskRequest(BaseModel):
 class SetModeRequest(BaseModel):
     execution_mode: Literal["resident_bridge", "human_in_loop"]
     bridge_url: str | None = None
+
+
+class KillRunRequest(BaseModel):
+    reason: str = "operator kill switch"
 
 
 class SubmitTaskRequest(BaseModel):
@@ -265,13 +285,16 @@ class CreateRunRequest(BaseModel):
     rubric: list[str] = Field(default_factory=lambda: ["正确性", "完整性", "可执行性"])
     # v0.4.3 分级准入：为 true 时拒绝 human_in_loop 成员（要求真正无人值守）
     require_unattended: bool = False
+    # v0.4.4 预算（None=用环境变量默认）
+    max_wall_sec: float | None = None
+    max_tokens: int | None = None
 
 
 # ---------------------------------------------------------------------------
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.3"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.4"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -413,16 +436,20 @@ def _notify_blocked(
 ) -> dict[str, Any]:
     """v0.4 阻塞通知：网页红点/声音/桌面通知同源，明确写清谁、卡哪步、重试几次。
 
-    v0.4.3 去重：同一任务 + 同一原因只保留一条未读；状态升级（reason 改变）才再报。
+    v0.4.3 去重：同一任务 + 同一原因只保留一条未读。
+    v0.4.4 梯度：level 1 重试 / 2 阻塞 / 3 需人工；同等级在 NOTIFY_COOLDOWN_SEC 内不重复打扰，
+    等级升高（重试→阻塞→人工）立即再报。
     """
+    level = 1 if (not needs_human and retries < MAX_TASK_RETRIES) else (2 if not needs_human else 3)
+    last = None
     for old in _NOTIFICATIONS:
-        if (
-            old.get("task_id") == task.task_id
-            and old.get("reason") == reason
-            and old.get("needs_human") == needs_human
-            and not old.get("acked")
-        ):
-            return old
+        if old.get("task_id") == task.task_id and old.get("run_id") == run.run_id:
+            last = old
+    if last is not None and not last.get("acked"):
+        same_reason = last.get("reason") == reason and bool(last.get("needs_human")) == needs_human
+        same_or_lower_level = level <= int(last.get("level", 0) or 0)
+        if same_reason or (same_or_lower_level and time.time() - float(last.get("ts", 0)) < NOTIFY_COOLDOWN_SEC):
+            return last
     if needs_human:
         message = f"{agent} 需人工接管：卡在 {task.stage}（{reason}），已停止自动重排"
     else:
@@ -431,6 +458,7 @@ def _notify_blocked(
         "id": uuid.uuid4().hex[:8],
         "ts": time.time(),
         "kind": "blocked",
+        "level": level,
         "run_id": run.run_id,
         "task_id": task.task_id,
         "agent_id": agent,
@@ -467,6 +495,53 @@ def _ack_task_notifications(task_id: str, why: str = "task_done") -> int:
             rec["acked_reason"] = why
             n += 1
     return n
+
+
+def _ack_run_notifications(run_id: str, why: str = "run_closed") -> int:
+    n = 0
+    for rec in _NOTIFICATIONS:
+        if rec.get("run_id") == run_id and not rec.get("acked"):
+            rec["acked"] = True
+            rec["auto_acked"] = True
+            rec["acked_reason"] = why
+            n += 1
+    return n
+
+
+def _notify_budget(run: BoardRun, detail: str) -> dict[str, Any]:
+    """v0.4.4 预算超限通知（同 run 只报一条未读）。"""
+    for old in _NOTIFICATIONS:
+        if old.get("run_id") == run.run_id and old.get("kind") == "budget" and not old.get("acked"):
+            return old
+    rec: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:8],
+        "ts": time.time(),
+        "kind": "budget",
+        "level": 3,
+        "run_id": run.run_id,
+        "task_id": None,
+        "agent_id": None,
+        "stage": run.stage,
+        "retries": 0,
+        "reason": "budget_exceeded",
+        "needs_human": True,
+        "action": "takeover",
+        "message": f"run {run.run_id} {detail}，已自动暂停（预算/kill switch）",
+        "acked": False,
+        "auto_acked": False,
+        "desktop": None,
+    }
+    _NOTIFICATIONS.append(rec)
+    _ev(run, "budget_notified", detail=detail)
+    if DESKTOP_NOTIFY:
+        def _bg() -> None:
+            try:
+                rec["desktop"] = _desktop_notify("MultiAgentBoard 预算", rec["message"])
+            except Exception:
+                rec["desktop"] = "failed"
+
+        threading.Thread(target=_bg, daemon=True).start()
+    return rec
 
 
 def _pause_run(run: BoardRun, reason: str, now: float) -> None:
@@ -567,6 +642,19 @@ def _supervise(now: float) -> None:
     """v0.4 监督器：ACK 超时 / 执行超时 / 掉线 / 被隔离，一律进入统一 stall 处理。"""
     for run in _RUNS.values():
         if run.stage in ("waiting_quorum", "paused", "completed", "failed"):
+            continue
+        # v0.4.4 预算：wall-clock / token 超限自动暂停 + 告警（默认很宽松）
+        wall_limit = run.max_wall_sec or RUN_MAX_WALL_SEC
+        token_limit = run.max_tokens or RUN_MAX_TOKENS
+        if now - run.started_at > wall_limit:
+            _pause_run(run, f"预算超限：wall-clock {now - run.started_at:.0f}s > {wall_limit:.0f}s", now)
+            run.budget_paused = True
+            _notify_budget(run, f"wall-clock 超预算（{now - run.started_at:.0f}s > {wall_limit:.0f}s）")
+            continue
+        if run.tokens_used > token_limit:
+            _pause_run(run, f"预算超限：tokens {run.tokens_used} > {token_limit}", now)
+            run.budget_paused = True
+            _notify_budget(run, f"token 超预算（{run.tokens_used} > {token_limit}）")
             continue
         for task in run.tasks:
             if task.status not in ("awaiting_ack", "running"):
@@ -1093,6 +1181,14 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "paused_reason": run.paused_reason,
         "paused_stage": run.paused_stage,
         "require_unattended": run.require_unattended,
+        "budget": {
+            "elapsed_sec": round(time.time() - run.started_at, 1),
+            "max_wall_sec": round(run.max_wall_sec or RUN_MAX_WALL_SEC, 1),
+            "tokens_used": run.tokens_used,
+            "max_tokens": run.max_tokens or RUN_MAX_TOKENS,
+            "killed": run.killed,
+            "budget_paused": run.budget_paused,
+        },
         "degraded_agents": run.degraded_agents,
         "blocked_tasks": blocked_view,
         "progress": {
@@ -1413,10 +1509,32 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             target_task.running_since = now
             _ev(target_run, "acked_implicit", task=target_task.task_id, agent=worker.agent_id)
 
+        # v0.4.4 token 预算：客户端可选上报，未上报按 0 计
+        tokens = int(req.payload.get("tokens", 0) or 0)
+        if tokens > 0:
+            target_run.tokens_used += tokens
+
         if target_task.stage == "answering":
             content = str(req.payload.get("content", "")).strip()
             if not content:
                 raise HTTPException(status_code=400, detail="Missing payload.content")
+            # v0.4.4 质量闸门：过短 / 与同 run 已有答案重复 -> 拒绝并计数，累计到上限转 stall 流程
+            normalized = re.sub(r"\s+", "", content)
+            gate_reason = None
+            if len(content) < MIN_ANSWER_CHARS:
+                gate_reason = f"too_short（{len(content)} < {MIN_ANSWER_CHARS} 字）"
+            elif any(re.sub(r"\s+", "", a.content) == normalized for a in target_run.answers):
+                gate_reason = "duplicate（与已提交答案重复）"
+            if gate_reason:
+                target_task.quality_rejects += 1
+                _ev(target_run, "answer_rejected", task=target_task.task_id, agent=worker.agent_id,
+                    reason=gate_reason, rejects=target_task.quality_rejects)
+                if target_task.quality_rejects >= QUALITY_REJECT_LIMIT:
+                    _handle_stall(target_run, target_task, now, "quality_gate")
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"质量闸门拒绝：{gate_reason}；累计 {target_task.quality_rejects} 次",
+                )
             new_id = str(len(target_run.answers))
             target_run.answers.append(
                 Answer(
@@ -1432,6 +1550,13 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             if worker.agent_id == target_task.excluded_agent_id:
                 raise HTTPException(status_code=403, detail="禁止评审自己的答案")
             scores = req.payload.get("scores", {})
+            # v0.4.4 rank 可选：单份答案评审无法横向排序，缺省记 0（不影响聚合）
+            rank_raw = req.payload.get("rank")
+            if rank_raw is None:
+                _ev(target_run, "rank_missing", task=target_task.task_id, agent=worker.agent_id)
+                rank_val = 0
+            else:
+                rank_val = int(rank_raw)
             target_run.reviews.append(
                 Review(
                     reviewer_agent_id=worker.agent_id,
@@ -1439,7 +1564,7 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
                     scores={k: float(v) for k, v in scores.items()},
                     weaknesses=list(req.payload.get("weaknesses", [])),
                     suggestions=list(req.payload.get("suggestions", [])),
-                    rank=int(req.payload.get("rank", 1)),
+                    rank=rank_val,
                 )
             )
 
@@ -1599,7 +1724,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.4.3",
+            "version": "0.4.4",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
@@ -1723,6 +1848,34 @@ def ack_notification(notification_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Notification not found")
 
 
+@app.post("/runs/{run_id}/kill")
+def kill_run(run_id: str, req: KillRunRequest | None = None) -> dict[str, Any]:
+    """v0.4.4 kill switch：立即终止 run，未完成任务标 dropped，通知全部消解。"""
+    now = time.time()
+    with _LOCK:
+        run = _RUNS.get(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if run.stage in ("completed", "failed"):
+            raise HTTPException(status_code=409, detail=f"Run already {run.stage}")
+        reason = (req.reason if req else None) or "operator kill switch"
+        for t in run.tasks:
+            if t.status not in ("completed", "dropped"):
+                t.status = "dropped"
+                t.blocked_reason = "run_killed"
+                t.assigned_to = None
+                t.lease_id = None
+                t.lease_expires_at = None
+                t.ack_deadline = None
+                t.running_since = None
+        run.killed = True
+        run.stage = "failed"
+        run.error = f"killed: {reason}"
+        _ev(run, "run_killed", reason=reason)
+        _ack_run_notifications(run_id, "run_killed")
+        return {"ok": True, "run_id": run_id, "stage": run.stage, "error": run.error}
+
+
 @app.post("/runs/{run_id}/resume")
 def resume_run(run_id: str) -> dict[str, Any]:
     """v0.4 人工恢复被阻塞暂停的 run：重置 blocked 任务、解除相关成员隔离。"""
@@ -1778,6 +1931,9 @@ def create_run(req: CreateRunRequest) -> dict[str, Any]:
         rubric=req.rubric,
         quorum_deadline=now + req.quorum_timeout_sec,
         require_unattended=req.require_unattended,
+        max_wall_sec=req.max_wall_sec if req.max_wall_sec is not None else RUN_MAX_WALL_SEC,
+        max_tokens=req.max_tokens if req.max_tokens is not None else RUN_MAX_TOKENS,
+        started_at=now,
     )
     with _LOCK:
         _sweep_expired(now)
@@ -1962,6 +2118,11 @@ def result_page(run_id: str) -> str:
       await fetch('/runs/' + runId + '/resume', {{method: 'POST'}});
       poll();
     }}
+    async function killRun() {{
+      if (!confirm('确认强制终止这个 run？未完成的任务会被丢弃。')) return;
+      await fetch('/runs/' + runId + '/kill', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: '{{}}'}});
+      poll();
+    }}
     async function poll() {{
       const res = await fetch('/runs/' + runId);
       if (!res.ok) {{ document.getElementById('app').textContent = '未找到该任务'; return; }}
@@ -1986,6 +2147,11 @@ def result_page(run_id: str) -> str:
       }}
       if (d.stage === 'paused') {{
         html += `<div class="card err"><b>已暂停：</b>${{d.paused_reason || ''}}<br/><button onclick="resumeRun()">恢复 run</button></div>`;
+      }}
+      if (d.budget) {{
+        const active = d.stage !== 'completed' && d.stage !== 'failed';
+        html += `<div class="card"><b>预算：</b>耗时 ${{d.budget.elapsed_sec}}s / ${{d.budget.max_wall_sec}}s ｜ tokens ${{d.budget.tokens_used}} / ${{d.budget.max_tokens}}` +
+          (active ? ` <button onclick="killRun()" style="margin-left:12px;background:#dc2626">强制终止 run</button>` : '') + `</div>`;
       }}
       if (d.blocked_tasks && d.blocked_tasks.length) {{
         html += `<div class="card err"><b>阻塞任务（红点提醒）</b>` + d.blocked_tasks.map(t =>
