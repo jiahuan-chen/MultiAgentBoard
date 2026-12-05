@@ -447,6 +447,28 @@ def main() -> None:
         assert all(t["status"] in ("dropped", "completed") for t in kst["tasks"]), kst["tasks"]
         print("V044_KILL_SWITCH: YES")
 
+        # 5.9 v0.5.0：SSE 推送（run 快照 + 通知流）
+        _, srun2 = req_json("POST", "/runs", {
+            "question": "v050 sse test",
+            "required_agents": ["g1", "g2"], "min_participants": 2,
+            "merger_id": "gm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
+        })
+        sid2 = srun2["run_id"]
+        got = b""
+        with urllib.request.urlopen(urllib.request.Request(f"{BASE}/runs/{sid2}/stream"), timeout=8) as resp:
+            assert resp.headers.get("content-type", "").startswith("text/event-stream"), resp.headers
+            for _ in range(8):
+                got += resp.read(200)
+                if b"event: snapshot" in got:
+                    break
+        assert b"event: snapshot" in got, got[:200]
+        print("V050_SSE_SNAPSHOT: YES")
+        with urllib.request.urlopen(urllib.request.Request(f"{BASE}/notifications/stream"), timeout=8) as resp:
+            assert resp.headers.get("content-type", "").startswith("text/event-stream"), resp.headers
+            nchunk = resp.read(200)
+        assert b"event: notifications" in nchunk, nchunk
+        print("V050_SSE_NOTIFICATIONS: YES")
+
         # 5.6 v0.4「需人工接管」模式：超时不重试，直接 blocked + needs_human 通知；长轮询
         register("h1", ["answer", "review", "objection"])
         req_json("POST", "/workers/h1/mode", {"execution_mode": "human_in_loop"})

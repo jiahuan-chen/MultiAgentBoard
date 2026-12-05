@@ -89,6 +89,15 @@
 
 **仍未做**：SSE/富前端、P2 worker 控制面（bridge_url 控制端点 + 回执签名）、落库持久化。
 
+## v0.5.0（2026-12-05 晚，DSH）：P1 SSE + 富前端
+
+1. **SSE**：`GET /runs/{id}/stream` 推 `snapshot`（md5 去重，变化才推）+ `events`（增量事件）+ `gone`；`GET /notifications/stream` 推未读通知变化；空闲 15s keep-alive。
+2. **前端**：EventSource 替换 1s 轮询，断开自动回退轮询；新增「实时事件流」与「Agent 池」卡片；租约改为每秒倒计时；保留「本轮轮到 / 卡点 / 预算 + 强制终止」。
+3. 验证：`V050_SSE_SNAPSHOT` / `V050_SSE_NOTIFICATIONS` 全过；页面冒烟含 EventSource 与两个新卡片。
+
+**仍未做**：P2 worker 控制面、落库持久化。
+
+
 
 
 ## v0.4.0（2026-12-05 傍晚，DSH）：治“假在线”

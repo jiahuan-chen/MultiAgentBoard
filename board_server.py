@@ -41,6 +41,7 @@ Controller & Web Endpoints:
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import json
 import os
@@ -58,7 +59,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
@@ -294,7 +295,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.4.4"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.5.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -1724,7 +1725,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.4.4",
+            "version": "0.5.0",
             "host": HOST,
             "port": PORT,
             "inbox_dir": str(INBOX_DIR),
@@ -1747,6 +1748,71 @@ def run_events(run_id: str) -> dict[str, Any]:
         if not run:
             raise HTTPException(status_code=404, detail="Run not found")
         return {"run_id": run_id, "count": len(run.events), "events": list(run.events)}
+
+
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+@app.get("/runs/{run_id}/stream")
+def stream_run(run_id: str) -> StreamingResponse:
+    """v0.5.0 P1：SSE 推送 run 快照 + 新事件（只读；断开自动重连/前端回退轮询）。"""
+
+    def gen():
+        last_events = 0
+        last_sig = None
+        idle = 0.0
+        while True:
+            with _LOCK:
+                run = _RUNS.get(run_id)
+                if run is None:
+                    yield _sse("gone", {"run_id": run_id})
+                    return
+                snap = _serialize_run(run)
+                new_events = list(run.events[last_events:])
+                last_events = len(run.events)
+            if new_events:
+                yield _sse("events", {"events": new_events})
+            sig = hashlib.md5(
+                json.dumps(snap, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()
+            if sig != last_sig:
+                last_sig = sig
+                yield _sse("snapshot", snap)
+                idle = 0.0
+            else:
+                idle += 1.0
+                if idle >= 15.0:  # 心跳，防代理超时断开
+                    idle = 0.0
+                    yield ": keep-alive\n\n"
+            time.sleep(1.0)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
+@app.get("/notifications/stream")
+def stream_notifications() -> StreamingResponse:
+    """v0.5.0 P1：SSE 推送未读通知（网页红点/声音的数据源）。"""
+
+    def gen():
+        last_sig = None
+        while True:
+            with _LOCK:
+                items = [dict(n) for n in _NOTIFICATIONS]
+                unacked = [n for n in items if not n.get("acked")]
+            sig = hashlib.md5(
+                json.dumps([(n.get("id"), n.get("acked")) for n in items], sort_keys=True).encode()
+            ).hexdigest()
+            if sig != last_sig:
+                last_sig = sig
+                yield _sse("notifications", {"unacked": unacked, "total": len(items)})
+            time.sleep(1.0)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 @app.get("/events")
@@ -2102,9 +2168,60 @@ def result_page(run_id: str) -> str:
   <p><a href="/">← 返回发起新讨论</a></p>
   <h2>Run: <code>{run_id}</code> <span id="stage" class="badge">加载中...</span></h2>
   <div id="app">正在加载...</div>
+  <div id="evlog" class="card"><h3>实时事件流（SSE）</h3><pre id="evlines" style="max-height:220px;overflow:auto">连接中...</pre></div>
+  <div id="agents" class="card"><h3>Agent 池</h3>加载中...</div>
   <script>
     const runId = {json.dumps(run_id)};
     let lastSig = '';
+    let sse = null;
+    let fallbackTimer = null;
+    function fmtTime(ts) {{ return ts ? new Date(ts * 1000).toLocaleTimeString() : '-'; }}
+    function appendEvents(events) {{
+      if (!events || !events.length) return;
+      const el = document.getElementById('evlines');
+      if (!el.dataset.ready) {{ el.textContent = ''; el.dataset.ready = '1'; }}
+      for (const e of events.slice(-80)) {{
+        const who = e.agent || e.agent_id || e.preferred || '';
+        const task = e.task || e.task_id || '';
+        el.textContent += `[${{fmtTime(e.ts)}}] ${{e.kind}}${{who ? ' · ' + who : ''}}${{task ? ' · ' + task : ''}}\n`;
+      }}
+      el.scrollTop = el.scrollHeight;
+      if (events.some(e => ['task_blocked', 'budget_notified', 'run_paused'].includes(e.kind))) beep();
+    }}
+    async function loadAgents() {{
+      try {{
+        const res = await fetch('/workers');
+        const d = await res.json();
+        document.getElementById('agents').innerHTML = '<h3>Agent 池</h3>' + d.workers.map(w =>
+          `<div>${{w.ready ? '🟢' : '🔴'}} <b>${{w.agent_id}}</b> ${{w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'}} ｜ 能力 ${{w.capabilities.join('/')}} ｜ 心跳 ${{w.seconds_since_heartbeat}}s${{w.fail_streak ? ' ｜ 失败 ' + w.fail_streak : ''}}${{w.quarantined_until ? ' ｜ 隔离中' : ''}}</div>`).join('');
+      }} catch (e) {{}}
+    }}
+    function connectSSE() {{
+      try {{
+        sse = new EventSource('/runs/' + runId + '/stream');
+        sse.addEventListener('snapshot', ev => poll(JSON.parse(ev.data)));
+        sse.addEventListener('events', ev => appendEvents(JSON.parse(ev.data).events));
+        sse.addEventListener('gone', () => {{ if (sse) sse.close(); }});
+        sse.onerror = () => {{
+          appendEvents([{{ ts: Date.now() / 1000, kind: 'sse_disconnected -> 回退轮询' }}]);
+          if (sse) {{ sse.close(); sse = null; }}
+          if (!fallbackTimer) fallbackTimer = setInterval(() => poll(), 1500);
+        }};
+      }} catch (e) {{
+        fallbackTimer = setInterval(() => poll(), 1500);
+      }}
+    }}
+    setInterval(() => {{
+      document.querySelectorAll('[data-exp]').forEach(el => {{
+        const exp = parseFloat(el.getAttribute('data-exp'));
+        if (!exp) return;
+        el.textContent = Math.max(0, Math.round(exp - Date.now() / 1000)) + 's';
+      }});
+    }}, 1000);
+    connectSSE();
+    poll();
+    loadAgents();
+    setInterval(loadAgents, 5000);
     function beep() {{
       try {{
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -2123,10 +2240,13 @@ def result_page(run_id: str) -> str:
       await fetch('/runs/' + runId + '/kill', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: '{{}}'}});
       poll();
     }}
-    async function poll() {{
-      const res = await fetch('/runs/' + runId);
-      if (!res.ok) {{ document.getElementById('app').textContent = '未找到该任务'; return; }}
-      const d = await res.json();
+    async function poll(preloaded) {{
+      let d = preloaded;
+      if (!d) {{
+        const res = await fetch('/runs/' + runId);
+        if (!res.ok) {{ document.getElementById('app').textContent = '未找到该任务'; return; }}
+        d = await res.json();
+      }}
       const badge = document.getElementById('stage');
       badge.textContent = (d.current_turn && d.current_turn.label) ? d.current_turn.label : d.stage;
       if (d.stage === 'failed' || d.stage === 'paused') badge.classList.add('err');
@@ -2167,7 +2287,7 @@ def result_page(run_id: str) -> str:
         html += `<div class="card"><h3>汇总得分榜</h3><pre>${{JSON.stringify(d.score_board, null, 2)}}</pre></div>`;
       }}
       if (d.tasks && d.tasks.length) {{
-        html += `<div class="card"><h3>任务队列与租约状态（括号内=现在轮到谁）</h3><pre>${{d.tasks.map(t => `[${{t.stage}}] ${{t.task_id}} | ${{t.status}} | 轮到=${{t.assigned_to || t.preferred_agent_id}} | attempts=${{t.attempts}} | orphaned=${{t.orphaned}} | 租约至=${{t.lease_expires_at ? new Date(t.lease_expires_at * 1000).toLocaleTimeString() : '-'}}`).join('\\n')}}</pre></div>`;
+        html += `<div class="card"><h3>任务队列与租约状态（括号内=现在轮到谁，租约倒计时实时刷新）</h3><pre>${{d.tasks.map(t => `[${{t.stage}}] ${{t.task_id}} | ${{t.status}} | 轮到=${{t.assigned_to || t.preferred_agent_id}} | attempts=${{t.attempts}} | orphaned=${{t.orphaned}} | 租约剩余=<span data-exp="${{t.lease_expires_at || 0}}">${{t.lease_expires_at ? Math.max(0, Math.round(t.lease_expires_at - Date.now() / 1000)) + 's' : '-'}}</span>`).join('\\n')}}</pre></div>`;
       }}
       if (d.answers && d.answers.length) {{
         html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}${{a.hidden ? ' <i style="color:#b45309">（作答阶段正文对所有人隐藏，进入评审后可见；长度 ' + a.content_len + ' 字）</i>' : ''}}${{a.hidden ? '' : `<pre>${{a.content}}</pre>`}}</div>`).join('') + `</div>`;
@@ -2175,9 +2295,7 @@ def result_page(run_id: str) -> str:
       document.getElementById('app').innerHTML = html;
       const sig = d.stage + ':' + (d.blocked_tasks || []).length + ':' + (d.paused_reason || '') + ':' + (d.current_blocker ? d.current_blocker.kind : '');
       if (sig !== lastSig && (d.stage === 'paused' || (d.blocked_tasks || []).length || (d.current_blocker && d.current_blocker.kind === 'board_stuck'))) {{ lastSig = sig; beep(); }}
-      if (d.stage !== 'completed' && d.stage !== 'failed') setTimeout(poll, 1000);
     }}
-    poll();
   </script>
 </body>
 </html>"""

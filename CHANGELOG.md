@@ -2,6 +2,44 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-05 晚 — v0.5.0 P1：SSE 实时推送 + 富前端（事件流/租约倒计时/Agent 池）
+
+对应上一轮终稿第七节「P1 可观测」：SSE 只推事件与快照，不另造状态协议。
+
+### 服务端
+
+- `GET /runs/{run_id}/stream`（`text/event-stream`）：
+  - `event: snapshot` —— 序列化后的 run 快照，仅在内容变化时推送（md5 去重），空闲每 15s 发 `: keep-alive`；
+  - `event: events` —— 新增的 append-only 事件（claim/submit/stall/blocked/阶段切换…）；
+  - `event: gone` —— run 不存在/已清空。
+- `GET /notifications/stream`：未读通知变化时推 `event: notifications`（网页红点/声音的数据源）。
+- 端口保活：`Cache-Control: no-cache` + `X-Accel-Buffering: no`；同步生成器由 FastAPI 线程池驱动，不阻塞事件循环。
+
+### 前端（`/runs/{id}/view`）
+
+- 用 `EventSource('/runs/{id}/stream')` 替换 1s 轮询；**SSE 断开自动回退到 1.5s 轮询**（页面顶部事件流会出现 `sse_disconnected -> 回退轮询`）。
+- 新增「实时事件流（SSE）」卡片：滚动展示最近 80 条事件（时间 + kind + agent + task），`task_blocked/budget_notified/run_paused` 触发提示音。
+- 新增「Agent 池」卡片：🟢/🔴 ready、常驻/需人工模式、能力、心跳、失败次数、隔离状态（每 5s 刷新）。
+- 任务列表的租约改为**每秒倒计时**（`租约剩余=<span data-exp>`），不再只显示固定时间。
+- 保留原有「本轮轮到」「当前卡点」「预算 + 强制终止」等显示。
+
+### 验证
+
+`python tests\test_multi_agent.py` 全过，新增：
+
+```
+V050_SSE_SNAPSHOT: YES
+V050_SSE_NOTIFICATIONS: YES
+```
+
+冒烟：页面含「实时事件流」「Agent 池」「EventSource」；`/runs/nope/stream` 返回 `text/event-stream` 且首个事件为 `gone`。
+
+### 仍未做
+
+- P2 worker 控制面（bridge_url + pause/resume/force_heartbeat/offline/reclaim + 回执签名）
+- 落库持久化（`_RUNS` 仍内存态）
+
+
 ## 2026-12-05 晚 — v0.4.4 质量闸门 / 预算与 kill switch / 通知梯度 / rank 语义
 
 对应上一轮终稿第六节「自主化后的新风险」与第八节「rank 字段语义」；预算按用户要求先给宽松默认。

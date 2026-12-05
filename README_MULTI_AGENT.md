@@ -47,6 +47,8 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - **作答期隐藏正文**（v0.4.3）：`waiting_quorum/answering` 阶段 `answers[].content=null`、`hidden=true`，只给 `content_len`；进入 `reviewing` 自动解密全文（防止后答者被锚定）
 - `POST /tasks/submit`（merging）会校验 `confidence` 上限：`0.95 - 0.05×unresolved 数 - (评审密度<2 ? 0.10 : 0)`，超出会被夹到上限并记 `confidence_clamped`
 - `GET /runs/{id}/events`、`GET /events`：P0 append-only 事件流水（run 级 / 全局 worker 生命周期）
+- `GET /runs/{id}/stream`（SSE，v0.5.0）：`snapshot` 事件推 run 快照（变化才推）、`events` 推增量事件、`gone` 表示 run 不存在；空闲每 15s 发 keep-alive
+- `GET /notifications/stream`（SSE，v0.5.0）：未读通知变化时推 `notifications` 事件
 - `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报
 - `GET /workers/registry`、`POST /workers/launch`、`POST /workers/stop`：P3 静态注册表 + 一键拉起/停止常驻 worker
 
