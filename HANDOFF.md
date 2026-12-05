@@ -96,3 +96,14 @@
 ## 已修复的坑（豆包桥接，非 Antigravity 代码）
 
 `examples/doubao_worker_bridge.py` 早期版本在 Windows 下用 `Path.rename` 归档同名文件会抛错且无异常保护，导致进程卡死；已改 `os.replace` + try/except + 详细日志。接管者写类似桥接时注意。
+## 卡点可见性（commit fa75b1d，回应"不知道卡在谁哪"）
+
+- `/runs/{id}` 新增 **`current_blocker`** 单字段：`{kind, waiting_on[], detail}`。kind 取值：`waiting_quorum` / `waiting_agent`（列出没答完的 agent）/ `paused` / `board_stuck`（该阶段任务全完成但没推进＝归档/推进报错，需人工）/ `stage_transition`。completed/failed 为 null。
+- 网页 `/runs/{id}` 顶部红色横幅直接显示"当前卡点 + 等待谁"，`board_stuck`/paused/blocked 触发提示音。不再靠侧面推断。
+- 修了两处字段误用：`TaskItem` 没有 `agent_id`（用 `assigned_to or preferred_agent_id`）；`BoardRun` 没有 `pause_reason`（是 `paused_reason`）。这两处曾让 GET /runs 直接 500。
+
+## 双代码库根因（重要，接管者必读）
+
+活着的 board（pid 32040，cmdline 相对路径 `board_server.py`）是 **DSH 那份副本**，不是桌面这份。因此：桌面 git 里的 P0/P3/卡点横幅**没有在 live 生效**；run 885f7373 的归档 500 发生在 live 副本。要让桌面改进生效，必须**从桌面目录重启 board**——会丢内存中所有 run（含卡死的 885f7373）。此重启属人工决策，豆包未擅自执行。重启命令（Python312，端口默认 8765）：
+`Start-Process python -ArgumentList '"C:\Users\Windows\Desktop\MultiAgentBoard\board_server.py"' -WorkingDirectory 'C:\Users\Windows\Desktop\MultiAgentBoard'`
+（含空格路径必须整体加引号；数组参数不引号=已验证死路。）
