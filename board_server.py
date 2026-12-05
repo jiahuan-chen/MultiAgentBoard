@@ -2537,6 +2537,12 @@ def submit_page() -> str:
       <input id="cdp_adapter" placeholder="examples/adapters/doubao.json" />
     </div>
   </div>
+  <div class="row">
+    <div style="flex:2;">
+      <label>启动网址（网页客户端用）</label>
+      <input id="cdp_url" value="https://www.workbuddy.cn/" />
+    </div>
+  </div>
   <div class="row" style="flex-wrap:wrap;">
     <button onclick="cdpCall('browser-start')">① 启动浏览器（带调试端口）</button>
     <button onclick="cdpCall('probe')">② 探测页面</button>
@@ -2594,6 +2600,7 @@ def submit_page() -> str:
       const port = parseInt(document.getElementById('cdp_port').value, 10);
       const agent = document.getElementById('cdp_agent').value.trim();
       const adapter = document.getElementById('cdp_adapter').value.trim();
+      const url = document.getElementById('cdp_url').value.trim();
       const map = {
         'browser-start': '/cdp/browser/start',
         'probe': '/cdp/probe',
@@ -2609,7 +2616,7 @@ def submit_page() -> str:
         const res = await fetch(map[action], {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({port, agent_id: agent, adapter, prompt: '用一句话介绍你自己'})
+          body: JSON.stringify({port, agent_id: agent, adapter, url, prompt: '用一句话介绍你自己'})
         });
         const d = await res.json();
         out.textContent = d.output || JSON.stringify(d, null, 2);
