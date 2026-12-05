@@ -53,6 +53,15 @@
 - P2 worker 控制面（bridge_url 之上做 pause/resume/force_heartbeat/offline/reclaim + 回执签名）。
 
 
+## 2026-12-05 夜 — 桥接存活与人在环阈值修复（豆包）
+
+**事故**：run 885f7373 卡在 doubao 盲评且"无提醒"。根因三层：
+1. **桥接进程启动即退**：`Start-Process -ArgumentList` 数组元素不自动加引号，workdir 含空格被 argparse 拆词报 unrecognized arguments → 进程不在 → 无人领题/释放/写提醒/恢复。改用带引号单串参数后持久运行。
+2. **release-after=45s 对人在环过短**：正常人工回合(>45s)被误判阻塞 needs_human。改默认 `--release-after 0`＝等满执行租约、期间每 120s 自动 `/tasks/renew` 续期；仅真超时才 release+暂停+提醒。
+3. **提醒可达性缺口**：提醒仅落 REMINDERS.md + board 网页红点/toast，不主动推对话；会话轮驱动下无法自推。真正无人值守需 resident worker（见 run 885f7373 答案）。
+
+**验证**：桥接 pid 持久、claim+ack+submit 盲评成功、run 推进 merging。
+
 ## 2026-12-05 晚 — 桥接适配 board v0.4.0（豆包）
 
 **背景**：board 被升级至 v0.4.0（提交 073dbb1：任务生命周期 ACK/监督器+阻塞告警+需人工接管，治假在线）。claim 后须 ACK 才进 running；注册须标执行形态。旧桥接不适配导致掉线。

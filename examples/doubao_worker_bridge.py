@@ -83,8 +83,9 @@ class Bridge:
             except Exception as exc:
                 self.log(f"heartbeat error: {exc}")
 
-    def wait_answer(self, task_id: str, deadline: float) -> dict | None:
+    def wait_answer(self, task_id: str, deadline: float, renew: dict | None = None) -> dict | None:
         path = self.answers / f"{task_id}.json"
+        last_renew = time.time()
         while time.time() < deadline:
             if path.exists():
                 try:
@@ -92,6 +93,12 @@ class Bridge:
                         return json.load(f)
                 except (json.JSONDecodeError, OSError):
                     pass  # 文件可能还在写，下一轮再读
+            if renew and (time.time() - last_renew) >= renew.get("interval", 120):
+                try:
+                    post(f"{self.base}/tasks/renew", {"agent_id": renew["agent"], "task_id": renew["task"], "lease_id": renew["lease"]})
+                    last_renew = time.time()
+                except Exception:
+                    pass
             time.sleep(0.5)
         return None
 
@@ -163,11 +170,11 @@ class Bridge:
                 self.log(f"acked task={task_id} exec_timeout={ack.get('exec_timeout_sec')}s")
             except Exception as exc:
                 self.log(f"ack failed: {exc}; fall back to claim lease")
-            deadline = min(lease_deadline, time.time() + self.release_after)
+            deadline = lease_deadline if self.release_after <= 0 else min(lease_deadline, time.time() + self.release_after)
             self.log(f"claimed task={task_id} run={claimed.get('run_id')} stage={stage} lease={lease_id} deadline_in={deadline - time.time():.0f}s; waiting for doubao answer")
 
             try:
-                payload = self.wait_answer(task_id, deadline)
+                payload = self.wait_answer(task_id, deadline, renew={"agent": self.agent_id, "task": task_id, "lease": lease_id, "interval": 120})
                 if payload is None:
                     # 改进：N 秒无答案主动 release 回池（P0）+ 暂停领取 + 提醒人工唤醒，避免空转重领循环
                     try:
@@ -210,7 +217,7 @@ def main() -> None:
     p.add_argument("--role", default="知识管理与学习体系顾问")
     p.add_argument("--capabilities", default="answer,review,objection")
     p.add_argument("--workdir", required=True)
-    p.add_argument("--release-after", type=float, default=45.0, help="领任务后 N 秒无答案主动 release 并暂停领取+提醒人工唤醒")
+    p.add_argument("--release-after", type=float, default=0.0, help="0=等到执行租约到期(期间自动续期,适合人在环); >0=N秒无答案主动release+暂停+提醒")
     p.add_argument("--execution-mode", default="human_in_loop", choices=["human_in_loop", "resident_bridge"], help="v0.4 执行形态标注")
     args = p.parse_args()
     bridge = Bridge(args.server, args.agent_id, args.role,
