@@ -946,6 +946,28 @@ def _advance_stage_if_ready(run: BoardRun) -> None:
         _ev(run, "archived", path=str(archive_path))
 
 
+def _current_blocker(run: BoardRun, now: float) -> dict[str, Any] | None:
+    """单字段卡点：让"卡在谁/卡在哪"一眼可见，无需侧面推断。"""
+    if run.stage in ("completed", "failed"):
+        return None
+    if run.stage == "paused":
+        return {"kind": "paused", "waiting_on": [], "detail": run.paused_reason or "paused"}
+    if run.stage == "waiting_quorum":
+        return {"kind": "waiting_quorum", "waiting_on": list(run.required_agents), "detail": "等待在线法定人数"}
+    cur = run.paused_stage if run.paused_stage else run.stage
+    tasks = [t for t in run.tasks if t.stage == cur]
+    if not tasks:
+        return {"kind": "stage_transition", "waiting_on": [], "detail": f"stage={cur} 任务尚未生成"}
+    waiting = [(t.assigned_to or t.preferred_agent_id or "?") for t in tasks if t.status != "completed"]
+    if waiting:
+        return {"kind": "waiting_agent", "waiting_on": waiting, "detail": f"stage={cur}"}
+    return {
+        "kind": "board_stuck",
+        "waiting_on": [],
+        "detail": f"stage={cur} 全部任务已完成但未推进（归档/推进报错，需人工干预）",
+    }
+
+
 def _serialize_run(run: BoardRun) -> dict[str, Any]:
     hide_authors = run.stage in ("waiting_quorum", "answering", "reviewing")
     answers_view = [
@@ -1027,6 +1049,7 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "final": asdict(run.final) if run.final else None,
         "objections": [asdict(o) for o in run.objections],
         "output_path": run.output_path,
+        "current_blocker": _current_blocker(run, time.time()),
     }
 
 
@@ -1847,6 +1870,11 @@ def result_page(run_id: str) -> str:
       if (d.error) html += `<br/><b style="color:#991b1b">失败原因：</b>${{d.error}}<br/><b>缺席列表：</b>${{(d.absent_agents || []).join(', ')}}`;
       if (d.output_path) html += `<br/><b>Obsidian 归档路径：</b><code>${{d.output_path}}</code>`;
       html += `</div>`;
+      if (d.current_blocker) {{
+        const b = d.current_blocker;
+        const who = b.waiting_on && b.waiting_on.length ? ('等待：' + b.waiting_on.join(', ')) : '无等待 agent（board 自身卡住）';
+        html += `<div class="card err"><b>⛔ 当前卡点：</b>${{b.kind}} · ${{who}}<br/>${{b.detail}}</div>`;
+      }}
       if (d.stage === 'paused') {{
         html += `<div class="card err"><b>已暂停：</b>${{d.paused_reason || ''}}<br/><button onclick="resumeRun()">恢复 run</button></div>`;
       }}
@@ -1870,8 +1898,8 @@ def result_page(run_id: str) -> str:
         html += `<div class="card"><h3>各 Agent 答案</h3>` + d.answers.map(a => `<div><b>答案 ${{a.answer_id}}</b> ${{a.agent_id ? '(' + a.agent_id + ')' : '(盲评隐藏中)'}}<pre>${{a.content}}</pre></div>`).join('') + `</div>`;
       }}
       document.getElementById('app').innerHTML = html;
-      const sig = d.stage + ':' + (d.blocked_tasks || []).length + ':' + (d.paused_reason || '');
-      if (sig !== lastSig && (d.stage === 'paused' || (d.blocked_tasks || []).length)) {{ lastSig = sig; beep(); }}
+      const sig = d.stage + ':' + (d.blocked_tasks || []).length + ':' + (d.paused_reason || '') + ':' + (d.current_blocker ? d.current_blocker.kind : '');
+      if (sig !== lastSig && (d.stage === 'paused' || (d.blocked_tasks || []).length || (d.current_blocker && d.current_blocker.kind === 'board_stuck'))) {{ lastSig = sig; beep(); }}
       if (d.stage !== 'completed' && d.stage !== 'failed') setTimeout(poll, 1000);
     }}
     poll();

@@ -11,3 +11,6 @@ __pycache__/
 *.log
 Thumbs.db
 Desktop.ini
+.test_inbox*/
+.repro*.log
+.test_inbox*.log
