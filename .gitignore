@@ -14,3 +14,5 @@ Desktop.ini
 .test_inbox*/
 .repro*.log
 .test_inbox*.log
+
+logs/
