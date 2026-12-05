@@ -16,3 +16,6 @@ Desktop.ini
 .test_inbox*.log
 
 logs/
+
+# CDP 浏览器配置目录（board /cdp/browser/start 为每个调试端口生成的 Edge/Chrome profile，几千个文件）
+.cdp-profiles/
