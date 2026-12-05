@@ -1,0 +1,61 @@
+# Multi-Agent 任务队列白板（MultiAgentBoard）
+
+多 agent 协作讨论控制器：多个 LLM Worker 对同一问题独立作答 → 盲评 → 终审合并 → 异议审查 → 成稿归档到 Obsidian inbox。**控制器本身不调用模型、绝不用 mock 补位**；答案全部由注册的 Worker 产生。
+
+本项目从 Antigravity 工作区独立抽出，供任意 agent 接管完善。接管前必读 `HANDOFF.md`。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `board_server.py` | FastAPI 控制器：注册/心跳/租约任务队列/阶段推进/归档 |
+| `agent_worker.py` | 通用主动 Worker：注册→心跳→领任务→调 OpenAI 兼容 API→提交 |
+| `multi_agent_orchestrator.py` | AgentConfig 与 OpenAICompatibleAdapter（被 agent_worker 引用） |
+| `start_workers.ps1` | 一键启动控制器（可选内置 Worker） |
+| `tests/test_multi_agent.py` | 回归测试：quorum/租约/盲评/端到端，自动用 8766+临时 inbox |
+| `tests/verify_*.py` | Antigravity 原始验证脚本（历史参考） |
+| `examples/doubao_worker_bridge.py` | 外部 agent 接入范例：人在环桥接，答案由 agent 本人写入 |
+| `HANDOFF.md` | 接管说明：方案对照、剩余工作、生产切换 |
+| `CHANGELOG.md` | 变更日志：历次改动记录 |
+
+## 运行
+
+```powershell
+.\start_workers.ps1                 # 生产：8765 + D:\Documents\knowledge\inbox
+python tests\test_multi_agent.py    # 回归测试（8766 + 临时目录，不碰生产）
+```
+
+环境变量：`BOARD_PORT`（默认 8765）、`OBSIDIAN_INBOX_DIR`（默认 `D:\Documents\knowledge\inbox`）、`HEARTBEAT_TTL_SEC`（默认 15）、`ORPHAN_AFTER_SEC`（优先任务未领取多久孤儿化，默认 30）、`SUPPLEMENT_GAP_THRESHOLD`（补轮触发的 Top2 绝对分差阈值，默认 0.5 分）、`SUPPLEMENT_CONF_THRESHOLD`（补轮触发的置信度阈值，默认 0.80）。
+内置 Worker 需要 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL`。
+
+## HTTP 协议
+
+- `POST /workers/register` `{agent_id, role, capabilities[]}`，能力：`answer / review / merge / objection`
+- `POST /workers/heartbeat` `{agent_id}`，间隔须小于 TTL
+- `POST /tasks/claim` `{agent_id, run_id?}` → `{has_task, task_id, lease_id, run_id, stage, payload, lease_expires_at}`
+- `POST /tasks/submit` `{agent_id, task_id, lease_id, payload}`
+- `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期租约，不限次数，默认延长一个 task_lease_sec
+- `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[]}`
+- `GET /runs`（可选 `?stage=` 过滤）、`GET /runs/{id}`、`GET /workers`、`GET /health`、`GET /`（控制台）
+
+## 阶段与 payload
+
+1. **answering**：payload=`{question, rubric}`；提交 `{"content": "答案"}`。每个 Worker 只答一次。
+2. **reviewing**：盲评，payload 隐藏作者；按 0-10 打 `{scores:{正确性,完整性,可执行性}, weaknesses[], suggestions[], rank}`。禁止自评。
+3. **merging**：仅 merge 能力 Worker；提交 `{final_answer, unresolved[], confidence}`。
+4. **条件补轮（初版，最多1轮）**：merging 后若 Top2 绝对分差 < 0.5 或 confidence < 0.80，复用原答题 agent 围绕 unresolved 补答→盲评→重新合并；补轮答案编号接续原字母。补完或无需补轮则进入异议。
+5. **objecting**：提交 `{agree, objections[], suggestions[]}`。全员完成后控制器把成稿写入 inbox。
+
+## 任务安全机制
+
+- 租约：领任务带 `lease_id` 与截止时间；过期或 Worker 掉线自动释放重分配，过期租约提交被拒（403/409）；可用 `/tasks/renew` 主动续期。
+- 优先归属：任务绑定 `preferred_agent_id`，该 Worker 在线时他人不可领；其掉线**或超过 `ORPHAN_AFTER_SEC` 未领取**后任务孤儿化，任何具备能力的 Worker 可接。
+- quorum：`required_agents` 未到齐且超时 → run 失败并记录 `absent_agents`，不 mock 补位。
+
+## 外部 agent 接入
+
+能读本地文件的 agent 用桥接模式（见 `examples/doubao_worker_bridge.py`）：脚本负责注册/心跳/领任务/交任务，答案由 agent 本人写入 `answers/<task_id>.json`，租约内未答则安全释放。纯网页 agent 手动贴 payload 作答后调 submit。
+
+## 归档与知识库规矩
+
+成稿归档到 `OBSIDIAN_INBOX_DIR`。若指向 `D:\Documents\knowledge\inbox`，须遵守该库 `AGENTS.md`：AI 只写 inbox、不碰 wiki/raw、不删文件、不代提交 git。

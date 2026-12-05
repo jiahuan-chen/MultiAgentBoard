@@ -1,0 +1,67 @@
+# 接管说明（HANDOFF）
+
+> 任何 agent 接手本项目，先读完本文件再动手。
+> 历次改动见 `CHANGELOG.md`；本项目已纳入 git 版本管理，`git log` 可查提交历史。
+
+## 来源与现状
+
+- 原项目：Antigravity 工作区 `D:\Agents\Workspace\Antigravity`，会话「修复多Agent系统缺陷」（id `fec923fa-14b1-4d03-960c-b408829852bf`）。
+- Antigravity 在进度 **4/7** 时 token 耗尽，最后一步「以 daemon 重启 board_server」被取消。7 步实施清单原文存于压缩会话数据库无法还原；但用户已提供核心设计方案（6 步状态机），下方「方案 vs 实现对照」为逐条核对代码的结果，接管者可直接据此排期。
+- 本目录由豆包于 2026-12-05 抽出并补全，已通过回归测试，可独立运行。
+
+## 已完成
+
+- 核心三模块原样抽出：`board_server.py` / `agent_worker.py` / `multi_agent_orchestrator.py`。
+- Antigravity 的 scratch 验证脚本保留在 `tests/verify_*.py`（历史参考）。
+- 豆包补全（对应截图中缺失的交付物）：
+  - `tests/test_multi_agent.py`：可移植回归测试（端口/归档走环境变量，默认 8766+临时目录）。
+  - `start_workers.ps1`：一键启动，支持 `-Port / -InboxDir / -Python / -WithBuiltInWorkers / -Mock`。
+  - `README_MULTI_AGENT.md`：架构、HTTP 协议、阶段 payload、安全机制、外部接入。
+  - `requirements.txt`：fastapi + uvicorn（其余皆标准库）。
+  - `examples/doubao_worker_bridge.py`：人在环外部 Worker 范例。
+
+## 验证结果（2026-12-05，Python312）
+
+`python tests\test_multi_agent.py` 全部通过：
+- quorum 超时 → run failed，absent_agents 正确记录，无 mock 补位；
+- 租约过期 → 任务重分配给 backup，过期租约提交被拒（409）；
+- 盲评隐藏作者、禁止自评；
+- 4 答题 + 12 评审 + 合并 + 4 异议端到端完成，成稿落入测试 inbox。
+
+## 生产切换注意事项（重要）
+
+- **原服务仍在 8765 运行**（进程从 `D:\Agents\Workspace\Antigravity` 启动），内存中有未完成讨论 run `445f9df5`（等待 workbuddy 异议）。**在该 run 完成前不要停原服务**，run 状态在内存中，重启即丢失。
+- 切换步骤：等 run 完成归档 → 停原 8765 进程 → 在本目录 `.\start_workers.ps1`（默认即 8765+真实 inbox）→ 各 agent 重新注册。
+- 本机默认 `python` 为 3.13（无 fastapi）；生产用 `C:\Users\Windows\AppData\Local\Programs\Python\Python312\python.exe`，或给 3.13 装 requirements。启动脚本用 `-Python` 指定。
+
+## 方案 vs 实现对照（核心方案由用户提供：6 步状态机）
+
+**已实现且符合方案**：并发作答；随机匿名（`Anonymizer.anonymize` 用 `random.shuffle` + A/B/C 编号，作者仅内部保留、绝不发给评审）；并发盲评禁自评；去极值聚合（`Aggregator._trimmed_mean` 每维度 ≥3 个分时去掉一最高一最低再均值）；终审合并（final_answer + unresolved + confidence）。
+**超出方案的 additions**：objecting 异议阶段（方案 6 步之外，建议保留）。
+
+**按方案缺失项的现状**：
+1. **第 6 步「条件补轮」——已实现（初版）**：merging 后若 Top2 绝对分差 < `SUPPLEMENT_GAP_THRESHOLD`（默认 0.5 分）或 confidence < `SUPPLEMENT_CONF_THRESHOLD`（默认 0.80），复用原答题 agent 围绕 unresolved 补答→盲评→重新合并，**最多 1 轮**，再进异议归档。补轮答案编号接续原字母、原有编号稳定；补轮任务允许原作者再次作答。
+2. **落库持久化缺失**（本次不做）：`_RUNS` 仍为纯内存 dict，重启即丢。
+3. **token 预算缺失**（本次不做）：仅时间约束，无 token/成本预算。
+4. **可选 LLM 主持人未实现**（本次不做，可选项）。
+
+**注意**：去极值需每维度 ≥3 个评分才触发；2–3 个答题 agent 时退化为简单均值。要让去极值生效，建议 ≥4 个答题 agent。
+
+## 运维改进点——前三项已实现（豆包）
+
+1. **被动 Worker 孤儿化（已实现）**：pending 优先任务超过 `ORPHAN_AFTER_SEC`（默认 30s）未被领取即孤儿化，任何具备能力的在线 Worker 可接手；掉线孤儿化保留。
+2. **租约续期（已实现）**：`POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`，不限次数，默认延长一个 task_lease_sec；过期/非本 worker 租约拒绝（409）。
+3. **run 列表（已实现）**：`GET /runs`（可选 `?stage=` 过滤），按创建时间倒序返回摘要。
+4. `agent_worker.py --mock` 仅供协议联调，真实讨论必须配 API Key。
+
+## 本次验证
+
+`tests/test_multi_agent.py` 全过：quorum、租约重分配、续期延长、过期拒绝、盲评隔离、**补轮触发与最多1轮**、**孤儿化接手**、**run 列表过滤**、mock 端到端归档。临时产物全部落在项目内 `.test_tmp/` 并自动清理，不出文件夹。
+
+## 知识库规矩
+
+归档若指向 `D:\Documents\knowledge\inbox`，遵守该库 `AGENTS.md`：AI 只写 inbox，不碰 wiki/raw，不删文件，不代提交 git。
+
+## 已修复的坑（豆包桥接，非 Antigravity 代码）
+
+`examples/doubao_worker_bridge.py` 早期版本在 Windows 下用 `Path.rename` 归档同名文件会抛错且无异常保护，导致进程卡死；已改 `os.replace` + try/except + 详细日志。接管者写类似桥接时注意。

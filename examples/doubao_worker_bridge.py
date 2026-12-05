@@ -1,0 +1,178 @@
+"""Doubao 桥接 Worker：接入 127.0.0.1:8765 任务队列。
+
+职责边界（遵守 D:\Documents\knowledge\AGENTS.md）：
+- 只做 注册 / 心跳 / 领任务 / 交任务 四件事。
+- 答案一律由豆包本人写入 answers/<task_id>.json，本脚本绝不生成 mock、绝不代答。
+- 不写知识库 wiki/raw，归档由控制器统一落 inbox。
+
+用法：
+  python doubao_worker_bridge.py --agent-id doubao --role "知识管理与学习体系顾问" --workdir <状态目录>
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post(url: str, body: dict, timeout: int = 15) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with _OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class Bridge:
+    def __init__(self, server: str, agent_id: str, role: str, capabilities: list[str], workdir: Path):
+        self.base = server.rstrip("/")
+        self.agent_id = agent_id
+        self.role = role
+        self.capabilities = capabilities
+        self.pending = workdir / "pending"
+        self.answers = workdir / "answers"
+        self.done = workdir / "done"
+        self.expired = workdir / "expired"
+        for d in (self.pending, self.answers, self.done, self.expired):
+            d.mkdir(parents=True, exist_ok=True)
+        self.log_path = workdir / "bridge.log"
+        self.stop = threading.Event()
+
+    def log(self, msg: str) -> None:
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        print(line, flush=True)
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def register(self) -> None:
+        res = post(f"{self.base}/workers/register", {
+            "agent_id": self.agent_id,
+            "role": self.role,
+            "capabilities": self.capabilities,
+        })
+        self.log(f"registered -> {res}")
+
+    def heartbeat_loop(self) -> None:
+        while not self.stop.wait(4.0):
+            try:
+                post(f"{self.base}/workers/heartbeat", {"agent_id": self.agent_id})
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    try:
+                        self.register()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                self.log(f"heartbeat error: {exc}")
+
+    def wait_answer(self, task_id: str, deadline: float) -> dict | None:
+        path = self.answers / f"{task_id}.json"
+        while time.time() < deadline:
+            if path.exists():
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        return json.load(f)
+                except (json.JSONDecodeError, OSError):
+                    pass  # 文件可能还在写，下一轮再读
+            time.sleep(0.5)
+        return None
+
+    def run(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self.register()
+                break
+            except Exception as exc:
+                self.log(f"waiting for controller: {exc}")
+                time.sleep(2)
+
+        threading.Thread(target=self.heartbeat_loop, daemon=True).start()
+        self.log("bridge online, polling tasks")
+
+        while not self.stop.is_set():
+            try:
+                claimed = post(f"{self.base}/tasks/claim", {"agent_id": self.agent_id})
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    try:
+                        self.register()
+                    except Exception:
+                        pass
+                time.sleep(1.0)
+                continue
+            except Exception as exc:
+                self.log(f"claim error: {exc}")
+                time.sleep(1.5)
+                continue
+
+            if not claimed.get("has_task"):
+                time.sleep(1.0)
+                continue
+
+            task_id = claimed["task_id"]
+            lease_id = claimed["lease_id"]
+            stage = claimed["stage"]
+            task_file = self.pending / f"{task_id}.json"
+            with open(task_file, "w", encoding="utf-8") as f:
+                json.dump(claimed, f, ensure_ascii=False, indent=2)
+            deadline = float(claimed.get("lease_expires_at") or (time.time() + 55)) - 3.0
+            self.log(f"claimed task={task_id} run={claimed.get('run_id')} stage={stage} lease={lease_id} deadline_in={deadline - time.time():.0f}s; waiting for doubao answer")
+
+            try:
+                payload = self.wait_answer(task_id, deadline)
+                if payload is None:
+                    os.replace(task_file, self.expired / f"{task_id}.json")
+                    self.log(f"task={task_id} lease expired without answer, released back to queue")
+                    continue
+
+                self.log(f"task={task_id} answer file found, submitting")
+                res = post(f"{self.base}/tasks/submit", {
+                    "agent_id": self.agent_id,
+                    "task_id": task_id,
+                    "lease_id": lease_id,
+                    "payload": payload,
+                })
+                self.log(f"submitted task={task_id} -> {res.get('stage')}")
+                os.replace(task_file, self.done / f"{task_id}.json")
+                ans = self.answers / f"{task_id}.json"
+                if ans.exists():
+                    os.replace(ans, self.done / f"{task_id}.answer.json")
+            except Exception as exc:
+                self.log(f"task={task_id} processing failed: {exc}\n{traceback.format_exc()}")
+                try:
+                    if task_file.exists():
+                        os.replace(task_file, self.expired / f"{task_id}.json")
+                except Exception:
+                    pass
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--server", default="http://127.0.0.1:8765")
+    p.add_argument("--agent-id", default="doubao")
+    p.add_argument("--role", default="知识管理与学习体系顾问")
+    p.add_argument("--capabilities", default="answer,review,objection")
+    p.add_argument("--workdir", required=True)
+    args = p.parse_args()
+    bridge = Bridge(args.server, args.agent_id, args.role,
+                    [c.strip() for c in args.capabilities.split(",") if c.strip()],
+                    Path(args.workdir))
+    try:
+        bridge.run()
+    except KeyboardInterrupt:
+        bridge.stop.set()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 测试临时产物（测试结束自动清理，双保险）
+.test_tmp/
+
+# 日志与系统杂项
+*.log
+Thumbs.db
+Desktop.ini
