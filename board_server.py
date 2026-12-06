@@ -1628,7 +1628,7 @@ def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any
             break
         time.sleep(0.25)
     return {"ok": okay, "pid": proc.pid, "port": req.port, "profile": str(profile), "url": req.url,
-            "output": f"浏览器已启动（pid {proc.pid}，端口 {req.port}）。请在弹出的窗口里登录豆包。"}
+            "output": f"浏览器已启动（pid {proc.pid}，端口 {req.port}）。请在弹出的窗口里登录对应网站。"}
 
 
 @app.post("/cdp/browser/stop")
