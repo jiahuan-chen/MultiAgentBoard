@@ -1,0 +1,10 @@
+{
+  "composer": "textarea[data-testid=\"chat_input_input\"]",
+  "send": "button[data-testid=\"chat_input_send_button\"]",
+  "messages": "[data-testid=\"receive_message\"] [data-testid=\"message_text_content\"]",
+  "busy_pattern": "$^",
+  "busy_selector": "",
+  "done_by": "stability",
+  "stable_sec": 4.0,
+  "require_send_idle": true
+}

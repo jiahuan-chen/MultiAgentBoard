@@ -254,7 +254,7 @@ class CDPWorker:
             "  const bEl = bSel ? document.querySelector(bSel) : null;"
             # 有 busy_selector 时以它为准（“发送 disabled”只代表输入框为空，不代表在生成）
             f"  const busy = bSel ? (!!bEl || new RegExp({pat}).test(label)) : (disabled || new RegExp({pat}).test(label));"
-            f"  return {{count: document.querySelectorAll({msgs}).length, busy, label}};"
+            f"  return {{count: document.querySelectorAll({msgs}).length, busy, label, sendPresent: !!s, sendDisabled: disabled}};"
             "})()"
         )
         return val or {"count": 0, "busy": True, "label": ""}
@@ -267,7 +267,33 @@ class CDPWorker:
         ) or "")
 
     def wait_done(self, baseline: int) -> str:
-        """按用户定调：先数消息（O(1)），再按钮；count+1 且 idle 才取。"""
+        """按用户定调：先数消息（O(1)），再按钮；count+1 且 idle 才取。
+
+        done_by=stability 时（豆包这类没有停止按钮的页面）：count+1 后只看文本稳定 N 秒。
+        """
+        if self.adapter.get("done_by") == "stability":
+            stable_sec = float(self.adapter.get("stable_sec", 3.0))
+            need = max(1, int(stable_sec / self.poll_sec))
+            deadline = time.time() + self.response_timeout
+            stable_text = None
+            ticks = 0
+            while time.time() < deadline:
+                st = self._status()
+                count = int(st.get("count") or 0)
+                if count > baseline:
+                    text = self._extract()
+                    if text.strip() and text == stable_text:
+                        ticks += 1
+                        send_idle = not st.get("sendPresent")
+                        if ticks >= need and (not self.adapter.get("require_send_idle") or send_idle):
+                            return text
+                    else:
+                        stable_text = text
+                        ticks = 0
+                    self.report("generating")
+                time.sleep(self.poll_sec)
+            raise RuntimeError(f"等待生成超时（{self.response_timeout:.0f}s）")
+
         deadline = time.time() + self.response_timeout
         seen_new = False
         idle_since = None
