@@ -2,6 +2,33 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-07 凌晨 — v0.8.4 重试风暴修复
+
+### 现象
+
+run `ce9250cc` 卡在 answering：workbuddy 的答题任务 `attempts=3727`、`lease_left≈797s`；
+run `763fcca1` 里两个 Agent 的 attempts 也到 1600+。任务永远不 blocked，CPU 一直被领取/释放循环占用。
+
+### 根因
+
+`release_task` 直接把任务打回 `pending`，**没有计入失败、也没有检查重试上限**；
+`attempts` 只在 claim 时自增，上限只在监督器的 stall 路径生效。
+于是 worker「领取 → 注入失败 → release」可以无限循环，attempts 一路涨到几千。
+
+### 修复
+
+- `release_task` 改走 `_handle_stall(..., "released")`：主动还书也算一次失败，
+  统一走重试/阻塞/通知/降级策略；
+- `_claim_once` 增加守卫：`attempts > MAX_TASK_RETRIES` 时不再出借，直接 `blocked(retry_exhausted)`；
+- 默认 `MAX_TASK_RETRIES` 从 2 降为 **1**（共 2 次领取机会），可用环境变量覆盖；
+- 隔离阈值独立为 `QUARANTINE_FAIL_THRESHOLD=3`，避免降重试后一失败就隔离。
+
+### 验证
+
+全套回归 `ALL TESTS PASSED`；测试里 `MAX_TASK_RETRIES=2` 保持旧断言，事件流里能看到
+`released` 后紧跟 `task_stalled` / `retry_scheduled`。
+
+
 ## 2026-12-06 傍晚 — v0.8.3 豆包接入 + 两个真实网页 Agent 零人工
 
 ### 豆包契约（实测）

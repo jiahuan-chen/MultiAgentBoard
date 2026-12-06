@@ -1,4 +1,4 @@
-"""
+﻿"""
 Task-Queue + Active-Worker Local Whiteboard Controller (FastAPI).
 Listens strictly on 127.0.0.1.
 
@@ -86,9 +86,9 @@ EXEC_TIMEOUT_BY_STAGE = {  # 执行阶段超时按任务复杂度分档（秒）
     "merging": float(os.getenv("EXEC_TIMEOUT_MERGING", "600.0")),
     "objecting": float(os.getenv("EXEC_TIMEOUT_OBJECTING", "300.0")),
 }
-MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "2"))  # 最多重试 2 次（共 3 次领取机会）
+MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "1"))  # 默认只重试 1 次（共 2 次领取机会）
 # 连续失败几次隔离：默认 = 重试次数 + 1，保证单 Worker 也能把任务走到 blocked 再被隔离
-QUARANTINE_FAIL_THRESHOLD = int(os.getenv("QUARANTINE_FAIL_THRESHOLD", str(MAX_TASK_RETRIES + 1)))
+QUARANTINE_FAIL_THRESHOLD = int(os.getenv("QUARANTINE_FAIL_THRESHOLD", "3"))
 QUARANTINE_SEC = float(os.getenv("QUARANTINE_SEC", "300.0"))  # 隔离时长
 DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1") != "0"  # 桌面通知开关
 
@@ -335,7 +335,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.8.1"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.8.4"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -651,6 +651,23 @@ def _apply_blocked_policy(run: BoardRun, task: TaskItem, agent: str | None, now:
             f"非必到成员 {agent} 卡在 {task.stage}，剩余 {len(remaining)} 人 < 最低 {run.min_participants} 人",
             now,
         )
+
+
+def _block_exhausted(run: BoardRun, task: TaskItem, now: float, reason: str) -> None:
+    """领取次数用尽：不再回池，直接 blocked + 告警（防止 release 风暴无限重领）。"""
+    agent = task.preferred_agent_id or task.assigned_to
+    task.status = "blocked"
+    task.blocked_at = now
+    task.blocked_reason = reason
+    task.assigned_to = None
+    task.lease_id = None
+    task.lease_expires_at = None
+    task.ack_deadline = None
+    task.running_since = None
+    _ev(run, "task_blocked", task=task.task_id, agent=agent, stage=task.stage,
+        reason=reason, retries=MAX_TASK_RETRIES, needs_human=False)
+    _notify_blocked(run, task, agent or "unknown", MAX_TASK_RETRIES, reason, needs_human=False)
+    _apply_blocked_policy(run, task, agent, now)
 
 
 def _handle_stall(run: BoardRun, task: TaskItem, now: float, reason: str) -> None:
@@ -1866,6 +1883,9 @@ def _claim_once(agent_id: str, run_id: str | None) -> dict[str, Any]:
             for task in ordered_tasks:
                 if not _is_worker_eligible(run, task, worker):
                     continue
+                if task.attempts > MAX_TASK_RETRIES:
+                    _block_exhausted(run, task, now, "retry_exhausted")
+                    continue
                 # v0.4：claim 只到 awaiting_ack，必须 ACK 才进入 running（假在线在这里被拦住）
                 task.status = "awaiting_ack"
                 task.assigned_to = worker.agent_id
@@ -2165,15 +2185,9 @@ def release_task(req: ReleaseTaskRequest) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail="Task is not claimed by this worker")
         if target_task.lease_id != req.lease_id:
             raise HTTPException(status_code=409, detail="Lease ID mismatch or expired")
-        target_task.status = "pending"
-        target_task.assigned_to = None
-        target_task.lease_id = None
-        target_task.lease_expires_at = None
-        target_task.ack_deadline = None
-        target_task.running_since = None
-        target_task.orphaned = False
-        target_task.pending_since = now
         _ev(target_run, "released", task=target_task.task_id, agent=worker.agent_id)
+        # 主动还书也算一次失败：计数 + 重试上限统一走 _handle_stall，避免 release 风暴无限重领
+        _handle_stall(target_run, target_task, now, "released")
         return {"ok": True, "task_id": target_task.task_id, "status": target_task.status}
 
 
@@ -2193,7 +2207,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.8.1",
+            "version": "0.8.4",
             "build": BUILD_HASH,
             "host": HOST,
             "port": PORT,

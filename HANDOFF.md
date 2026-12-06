@@ -156,6 +156,15 @@
 **边界**：只覆盖能连 Chromium/Electron 调试端口的客户端；每家要 DOM adapter；调试端口只绑 loopback；
 launcher 负责启动与看门狗；非 Chromium 继续人工或别的适配器。
 
+## v0.8.4（2026-12-07 凌晨，DSH）：重试风暴修复
+
+- 现象：run `ce9250cc` 的答题任务 attempts=3727 仍 running；`763fcca1` 里 attempts 1600+。
+- 根因：`release_task` 直接回池、不计数也不查上限；`attempts` 只在 claim 自增，上限只在 stall 路径生效，
+  于是「领取→注入失败→release」可以无限循环。
+- 修复：release 走 `_handle_stall(..., "released")` 计入失败；claim 守卫 `attempts > MAX_TASK_RETRIES`
+  直接 blocked；默认重试 2 → 1；隔离阈值独立为 3。
+
+
 ## v0.8.3（2026-12-06 傍晚，DSH）：豆包接入 + 两个真实网页 Agent 零人工
 
 - 豆包 adapter：`textarea[data-testid="chat_input_input"]`（会话页回退 `.tiptap.ProseMirror`）、

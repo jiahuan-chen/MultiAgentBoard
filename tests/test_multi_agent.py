@@ -103,6 +103,7 @@ def main() -> None:
     env["BOARD_PORT"] = str(PORT)
     env["OBSIDIAN_INBOX_DIR"] = str(inbox)
     env["ORPHAN_AFTER_SEC"] = "2.0"  # 加速孤儿化测试
+    env["MAX_TASK_RETRIES"] = "2"    # 测试沿用 2 次重试断言；生产默认 1
     # P3: 测试用静态注册表（落 .test_tmp，不出文件夹）
     reg_path = tmp_root / "registry.json"
     reg_path.write_text(json.dumps([{
