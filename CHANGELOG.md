@@ -2,39 +2,46 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
-## 2026-12-06 05:25 — 深挖：WPS 云盘窗口为何失忆（未复现，已布哨兵）
+## 2026-12-06 下午 — v0.8.2 第一个真实网页 Agent：WorkBuddy 接入
 
-- **定位到的结构性原因**：`输出为PDF` 是 Cloud Files 占位目录；WPS云盘有两个桌面命名空间入口（现行 `…22` 可解析，旧 `…20` 已不可解析）；WPS 整体重启（`qingrestart`）会在同一秒重写全部入口注册（01:29:35），首个弹窗紧随其后（01:29:36）。
-- **实验排除**：改写注册表值、删建导航入口、外壳广播、重启 `wpscloudsvr`、现行/旧入口开窗、临时改坏入口目标——都不能让窗口失忆（详见 HANDOFF「深挖」一节）。源头机制尚未复现。
-- 新增 `tools\explorer_zombie_guard.ps1`（哨兵：记录进程/注册表/云盘窗口变化，失忆窗口自动关闭并留证，清理残留弹窗）、`tools\start_zombie_guard.ps1`、`tools\stop_zombie_guard.ps1`。
-- 实验期间临时改动过 HKCU `…22` 命名空间键与导航入口，均已还原并验证（`Shell.NameSpace` 可解析、入口值正确）。
+### 页面契约（实测）
 
-## 2026-12-06 05:00 — 弹窗根因定罪：僵尸资源管理器窗口触发"重新导航"，已处置
+- 输入框：`[role="textbox"][contenteditable="true"]`
+- 发送：`button[aria-label="发送"]`（输入为空时 disabled）
+- 生成中：`button[aria-label="停止"]` 存在
+- 助手消息：`.cr-markdown`（最后一条为最新回答）
+- 正确入口：**`https://www.workbuddy.cn/app`**（`/` 只是登录引导，不是网页端）
 
-**结论**：弹窗 = 某个状态异常的资源管理器窗口（「输出为PDF」，WPS 云盘目录，shell 查不到其位置）在桌面目录树内批量文件变动时触发 `explorerframe.dll!CheckAndReNavigateToParentTask::_RenavigateToParent`，经 `windows.storage.dll!ShellExecuteProvider::Provider → CShellExecute::ExecuteNormal` 打开失败后 `_TryErrorMsgBox` 弹框。关闭该窗口后，同一突发探针两轮均为 0 弹窗。详见 HANDOFF 顶部「★」一节。
+adapter 文件：`examples/adapters/workbuddy.json`。
 
-**更正上一条记录**：上一条把原因写成"DSH 打开自己产出的 .out/.err"——不成立；文件关联补全本身没错，但与弹窗无因果关系。
+### cdp_worker 修正
 
-- 新增判定探针：`tools\burst_one.ps1`（单目录突发+弹窗/日志计数）、`tools\shnotify_probe.ps1`（纯通知不弹，排除"刷新级别"假设）、`tools\probe_ext_assoc.ps1`（给探针后缀绑真关联，证明不按后缀查）、`tools\desktop_tree_types.ps1`（桌面目录树后缀清点）。
-- 新增定罪工具：`tools\dialog_stack.ps1`、`tools\caller_scan.ps1`、`tools\rpc_client_scan.ps1`、`tools\stack_pointers.ps1`、`tools\thread_probe.ps1`、`tools\worker_catch.ps1`、`tools\shell_execute_catch.ps1`、`tools\sym_resolve.ps1`、`tools\sym_enum.ps1`、`tools\pdb_symbols.ps1`（微软公开 PDB → `D:\downloads`，不建子文件夹）。
-- 新增运维脚本：`tools\explorer_window_check.ps1`（列出/关闭僵尸窗口、清理残留弹窗）。
-- 修 `tools\repro_cdp_popup.ps1` 计数器作用域 bug（弹窗计数恒 0）。
-- 未提交的一批工具（`dialog_list.ps1`、`burst_probe.ps1`、`assoc_health.ps1`、`desktop_items_assoc.ps1`）随本次一并入库。
-- 临时注册表项（`HKCU\Software\Classes\.pb`、`DoubaoProbe.File`）已撤销；`Unknown` 兜底未启用。
+- `--url`：连上后找不到输入框时先 `Page.navigate` 到指定地址（默认面板填 `/app`）；
+- 输入框兜底选择器：`[role=textbox][contenteditable=true]` / `.tiptap.ProseMirror` / `textarea`；
+- 消息容器兜底：`.cr-markdown` / `[data-role=assistant]`；
+- contenteditable 用 CDP `Input.insertText`（受信任输入，React/ProseMirror 能感知）；
+- 发送键 enable 轮询（最多 3.6s），仍不可点退 Enter；
+- `busy_selector` 存在时以它为准（不再把“发送 disabled”误当生成中）；
+- 失败/释放后重置 `busy`，避免 `ready` 永远 false；
+- worker 日志落 `.cdp-logs/<agent>.log`。
 
-## 2026-12-06 凌晨 — 补齐文件关联 + Explorer「无关联」弹窗现场抓捕工具
+### 面板
 
-> （本条的"原因"判断已被 05:00 那条更正，保留原文作为过程记录。）
+- adapter 默认 `examples/adapters/workbuddy.json`，网址默认 `https://www.workbuddy.cn/app`；
+- 「④ 接进白板」在端口未监听时**自动先启动浏览器**（白板重启后只需点一次）；
+- 浏览器/worker 尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离 board 进程树；受 DSH 后台 Job 限制可能失败，
+  失败时 board 重启仍会带走它们，靠 ④ 自动重启兜底。
 
-**现场定位**（豆包，只读监听抓到）：屏幕上两个「Explorer.EXE 该文件没有与之关联的应用」弹窗，对话框线程创建于 **01:29:36** 与 **02:04:59**；后者与 `D:\Agents\Workspace\DSH\work\board\.cdpdebug\chrome.err` 的写入同秒，且 `.out/.err` 在本机**无任何关联**——DSH 调试 CDP 时打开自己产出的 `.out/.err` 即弹。弹窗与权限/提权无关；单纯生成文件不会弹，必须有进程执行"打开"动作（脚本里查不到，属对话型 agent 的一次性 shell 命令）。
+### 验证（两次真实网页无人值守）
 
-- `tools/fix_file_associations.ps1` 扩展（按用户规则）：
-  - **代码/配置类 → VS Code**：`.toml .yaml .yml .cfg .conf .jsonl .env .lock .sh .patch .diff .orig .rej .editorconfig .gitignore .gitattributes .gitkeep .gitmodules .db .sqlite .sqlite3`（`.ini` 已有用户默认应用，跳过）
-  - **其余文本类 → 记事本**：`.out .err .tmp .bak .pid`
-  - 只写 HKCU；已有 `UserChoice` 的扩展名跳过；末尾用 `AssocQueryString` 验证 ShellExecute 实际命令（无弹窗），结果全部 OK。
-- 新增 `tools/catch_noassoc_popup.ps1`（只读监听，后台常驻）：发现 `#32770 / Explorer.EXE` 对话框即记录正文(UIA)、对话框线程创建时间、此前 8s 内新启动进程的完整命令行与父进程 → `logs/noassoc_popup.log`。**再弹时看日志即可知道是哪家 agent、哪条命令、打开了什么**。停止：`tools/stop_popup_watch.ps1`；查看当前弹窗：`tools/inspect_explorer_dialogs.ps1`。
-- `tools/audit_shell_open.ps1` 的后缀清单扩到上述全部后缀。
-- 治本仍需：各 agent 规则里禁止用 shell 打开文件（路径当文本给用户）。
+```
+run 08d2cc7a：answering → reviewing → merging → objecting → completed
+归档 20261206_160812-08d2cc7a.md
+run 42a91e8f：同上，completes；归档 20261206_162143-42a91e8f.md
+```
+
+WorkBuddy 全程自己完成作答/评审/异议；对合并稿返回 `agree=false`（记录在案，不影响归档）。
+
 
 ## 2026-12-06 凌晨 — v0.8.0 CDP Worker 适配器（执行层接进原控制器）
 

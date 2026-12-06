@@ -99,6 +99,8 @@ python examples\cdp_worker.py --board http://127.0.0.1:8765 --agent-id cdp_arch 
 - **也有按钮**：首页「CDP 接入」卡片提供 ①启动浏览器（带调试端口）②探测页面 ③干跑一个问题
   ④接进白板 ⑤停止 Worker / 关闭浏览器；对应接口 `/cdp/*`，只接受 loopback 调用；
 - 浏览器级 E2E：`python tests\cdp_e2e.py`（需本机 Chrome/Edge 与启动进程的权限；不在沙箱套件里跑）。
+- 已接通的真实页面：WorkBuddy（入口 `https://www.workbuddy.cn/app`，adapter `examples/adapters/workbuddy.json`；
+  composer `[role=textbox][contenteditable=true]`、send `button[aria-label=发送]`、busy `button[aria-label=停止]`、messages `.cr-markdown`）。
 
 边界：只覆盖能稳定连 Chromium/Electron 调试端口的客户端；非 Chromium 继续人工或别的适配器；
 调试端口只绑 127.0.0.1；DOM 改版即断，需降级人工。
