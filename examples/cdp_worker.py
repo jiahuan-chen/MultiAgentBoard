@@ -178,6 +178,23 @@ class CDPWorker:
                     break
         self.log("cdp connected", page=target.get("url", "")[:80])
 
+    def _navigate(self, url: str) -> None:
+        self.log("navigate", url=url)
+        try:
+            self.cdp.call("Page.enable")
+            self.cdp.call("Page.navigate", {"url": url})
+        except Exception as exc:
+            self.log("navigate failed", error=str(exc)[:120])
+            return
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            time.sleep(0.5)
+            if self._composer_selector():
+                self.page_ready = True
+                time.sleep(0.6)
+                return
+        self.page_ready = False
+
     def _press_enter(self) -> None:
         self.cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
         self.cdp.call("Input.dispatchKeyEvent", {"type": "char", "key": "Enter", "text": "\r"})
@@ -391,6 +408,12 @@ class CDPWorker:
         stop_renew = threading.Event()
         threading.Thread(target=self.renew_loop, args=(task_id, lease_id, stop_renew), daemon=True).start()
         try:
+            fresh = self.adapter.get("fresh_url")
+            if fresh:
+                # 有些页面连续程序化发送后会卡死（豆包会话页），每题从新会话开始最稳
+                self._navigate(str(fresh))
+                if not self.page_ready:
+                    raise RuntimeError(f"导航到 {fresh} 后找不到输入框")
             prompt = self._build_prompt(claimed)
             baseline = self._inject(prompt)
             if baseline < 0:

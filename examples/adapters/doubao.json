@@ -6,5 +6,6 @@
   "busy_selector": "",
   "done_by": "stability",
   "stable_sec": 4.0,
-  "require_send_idle": true
+  "require_send_idle": true,
+  "fresh_url": "https://www.doubao.com/chat/"
 }
