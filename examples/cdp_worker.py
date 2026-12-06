@@ -67,6 +67,7 @@ class CDPWorker:
         self.page_ready = False
         self.busy = False
         self.phase = "init"
+        self.url = (getattr(args, "url", "") or "").strip()
         # DOM adapter：接新厂商页面只改这个 JSON，不改代码
         self.adapter: dict[str, Any] = {
             "composer": "#composer",
@@ -136,6 +137,18 @@ class CDPWorker:
                 return
 
     # ---------- 页面 ----------
+    def _composer_selector(self) -> str | None:
+        comp = json.dumps(self.adapter["composer"])
+        if self.cdp.evaluate(f"!!document.querySelector({comp})"):
+            return self.adapter["composer"]
+        # 没配 adapter / 配错时，退到常见输入框选择器，避免直接崩
+        for cand in ("[role='textbox'][contenteditable='true']", ".tiptap.ProseMirror", "textarea"):
+            if self.cdp.evaluate("!!document.querySelector(%s)" % json.dumps(cand)):
+                self.log("composer fallback", selector=cand)
+                self.adapter["composer"] = cand
+                return cand
+        return None
+
     def connect(self) -> None:
         if not wait_for_port(self.cdp_port, timeout=self.response_timeout):
             raise RuntimeError(f"CDP 端口 {self.cdp_port} 没有起来（launcher 没启动该 agent？）")
@@ -144,10 +157,25 @@ class CDPWorker:
             raise RuntimeError(f"端口 {self.cdp_port} 没有 page 目标")
         self.cdp = CDP(target["webSocketDebuggerUrl"], timeout=10)
         self.cdp.call("Runtime.enable")
-        comp = json.dumps(self.adapter["composer"])
-        self.page_ready = bool(self.cdp.evaluate(f"!!document.querySelector({comp})"))
-        if not self.page_ready:
-            raise RuntimeError(f"页面里找不到输入框 {self.adapter['composer']}（DOM adapter 不匹配）")
+        if self._composer_selector() is None and self.url:
+            self.log("navigate to", url=self.url)
+            try:
+                self.cdp.call("Page.enable")
+                self.cdp.call("Page.navigate", {"url": self.url})
+            except Exception as exc:
+                self.log("navigate failed", error=str(exc)[:120])
+            time.sleep(3.0)
+            self._composer_selector()
+        if self._composer_selector() is None:
+            page = self.cdp.evaluate("location.href") if self.cdp else "?"
+            raise RuntimeError(f"页面里找不到输入框 {self.adapter['composer']}（当前页 {page}）")
+        self.page_ready = True
+        if not self.adapter.get("messages") or self.adapter["messages"] == ".msg.assistant":
+            for cand in (".cr-markdown", "[data-role='assistant']"):
+                if self.cdp.evaluate("!!document.querySelector(%s)" % json.dumps(cand)):
+                    self.log("messages fallback", selector=cand)
+                    self.adapter["messages"] = cand
+                    break
         self.log("cdp connected", page=target.get("url", "")[:80])
 
     def _press_enter(self) -> None:
@@ -393,6 +421,7 @@ def main() -> int:
     parser.add_argument("--role", default="CDP Worker")
     parser.add_argument("--capabilities", default="answer,review,objection")
     parser.add_argument("--adapter", default="", help="DOM adapter JSON：composer/send/messages/busy_pattern/busy_selector")
+    parser.add_argument("--url", default="", help="连上后若找不到输入框，先导航到这个地址（例如 https://www.workbuddy.cn/app）")
     parser.add_argument("--selftest", default="", help="只注入一条 prompt 并打印提取结果，不接 board")
     parser.add_argument("--wait-sec", type=float, default=30.0)
     parser.add_argument("--poll-sec", type=float, default=0.8)

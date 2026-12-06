@@ -1575,7 +1575,7 @@ class CdpPortRequest(BaseModel):
 
 
 class CdpBrowserRequest(CdpPortRequest):
-    url: str = "https://www.doubao.com/chat/"
+    url: str = "https://www.workbuddy.cn/app"
     profile: str = ""
 
 
@@ -1589,6 +1589,7 @@ class CdpSelftestRequest(CdpPortRequest):
 class CdpWorkerStartRequest(CdpPortRequest):
     agent_id: str = Field(..., min_length=1)
     adapter: str = ""
+    url: str = ""
     role: str = "CDP Worker"
     capabilities: str = "answer,review,objection"
 
@@ -1707,6 +1708,8 @@ def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, 
             "--cdp-port", str(req.port), "--role", req.role, "--capabilities", req.capabilities]
     if req.adapter:
         args += ["--adapter", req.adapter]
+    if req.url:
+        args += ["--url", req.url]
     log_dir = CDP_BASE / ".cdp-logs"
     log_dir.mkdir(exist_ok=True)
     log_file = open(log_dir / f"{req.agent_id}.log", "a", encoding="utf-8")
@@ -2540,13 +2543,13 @@ def submit_page() -> str:
     </div>
     <div>
       <label>adapter 路径（可留空）</label>
-      <input id="cdp_adapter" placeholder="examples/adapters/doubao.json" />
+      <input id="cdp_adapter" value="examples/adapters/workbuddy.json" />
     </div>
   </div>
   <div class="row">
     <div style="flex:2;">
       <label>启动网址（网页客户端用）</label>
-      <input id="cdp_url" value="https://www.workbuddy.cn/" />
+      <input id="cdp_url" value="https://www.workbuddy.cn/app" />
     </div>
   </div>
   <div class="row" style="flex-wrap:wrap;">
