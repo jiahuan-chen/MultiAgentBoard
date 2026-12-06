@@ -156,6 +156,16 @@
 **边界**：只覆盖能连 Chromium/Electron 调试端口的客户端；每家要 DOM adapter；调试端口只绑 loopback；
 launcher 负责启动与看门狗；非 Chromium 继续人工或别的适配器。
 
+## v0.8.3（2026-12-06 傍晚，DSH）：豆包接入 + 两个真实网页 Agent 零人工
+
+- 豆包 adapter：`textarea[data-testid="chat_input_input"]`（会话页回退 `.tiptap.ProseMirror`）、
+  send `button[data-testid="chat_input_send_button"]`、messages `receive_message/message_text_content`、
+  `done_by=stability` + `stable_sec=4` + `require_send_idle`（豆包没有停止按钮）；
+- **fresh_url**：两个厂商的会话页连续程序化发送几次后会卡死，adapter 每题先回首页/新会话再注入；
+- JSON 解析失败时：answering 用正文、merging 用正文；reviewing/objecting 不降级（不伪造分数）；
+- 验证：run `a8a84505`（doubao + workbuddy）零人工四阶段 completed，归档 `20261206_171426-a8a84505.md`。
+
+
 ## v0.8.2（2026-12-06 下午，DSH）：WorkBuddy 真实网页接入
 
 - WorkBuddy 契约：composer `[role="textbox"][contenteditable="true"]`、send `button[aria-label="发送"]`、

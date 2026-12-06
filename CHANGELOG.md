@@ -2,6 +2,42 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-06 傍晚 — v0.8.3 豆包接入 + 两个真实网页 Agent 零人工
+
+### 豆包契约（实测）
+
+- composer：首页 `textarea[data-testid="chat_input_input"]`，会话页回退 `.tiptap.ProseMirror`；
+- send：`button[data-testid="chat_input_send_button"]`（有文字才出现）；
+- 助手消息：`[data-testid="receive_message"] [data-testid="message_text_content"]`；
+- **没有“停止/停止生成”按钮**，无法用 busy 判完成 → `done_by=stability`（count+1 后文本稳定 4s，
+  且发送按钮消失 `require_send_idle`）。
+
+### 关键修复
+
+- **fresh_url**：豆包/WorkBuddy 在同一会话连续程序化发送几次后会卡死（输入保留、发送无反应）。
+  adapter 现在每题先 `Page.navigate` 回首页/新会话再注入；
+- 豆包每题从新会话开始，规避会话页卡死；
+- 真实页面不返回 JSON 时做无损降级：answering 用正文当 `content`、merging 用正文当 `final_answer`；
+  reviewing/objecting 仍要求结构化（**不编造评分**）。
+
+### 验证：两个真实网页 Agent、零人工
+
+```
+run a8a84505：doubao + workbuddy
+answering → reviewing → merging → objecting → completed
+归档 20261206_171426-a8a84505.md
+scores A 8.5 / B 7.3333；objections: doubao True, workbuddy True
+```
+
+上一轮 WorkBuddy 单 Agent 的两次无人值守（08d2cc7a / 42a91e8f）仍有效；豆包这边先用
+`--selftest` 连续两次验证了注入/提取，再跑完整 run。
+
+### 限制
+
+- fresh_url 意味着每个任务独立会话，不共享跨任务上下文（提示词本身自带全部信息）；
+- 评审/异议需要模型按要求输出 JSON，真实页面偶尔会写成 Markdown（此时任务失败重试，不会伪造分数）。
+
+
 ## 2026-12-06 下午 — v0.8.2 第一个真实网页 Agent：WorkBuddy 接入
 
 ### 页面契约（实测）
