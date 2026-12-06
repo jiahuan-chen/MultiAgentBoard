@@ -156,6 +156,14 @@
 **边界**：只覆盖能连 Chromium/Electron 调试端口的客户端；每家要 DOM adapter；调试端口只绑 loopback；
 launcher 负责启动与看门狗；非 Chromium 继续人工或别的适配器。
 
+## v0.9.0（2026-12-07 凌晨，DSH）：运行模式切换，两套方案隔离
+
+- 首页「运行模式」按钮：CDP 网页模式 / 驻留 Worker 模式；CDP 面板只在 CDP 模式显示；
+- worker 注册带 `scheme`，run 创建时快照模式，派活/集结只选同 scheme；跨方案必到/合并者 400；
+- worker 模式下 /cdp/browser|workers/start 409，不再自动拉浏览器；模式落盘 `.board_mode`，默认 worker。
+- 验证：V090_MODE_SWITCH_ISOLATION；ALL TESTS PASSED。
+
+
 ## v0.8.4（2026-12-07 凌晨，DSH）：重试风暴修复
 
 - 现象：run `ce9250cc` 的答题任务 attempts=3727 仍 running；`763fcca1` 里 attempts 1600+。

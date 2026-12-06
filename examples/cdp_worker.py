@@ -109,6 +109,7 @@ class CDPWorker:
                     "role": self.role,
                     "capabilities": self.capabilities,
                     "execution_mode": "resident_bridge",
+                    "scheme": "cdp",
                 })
                 self.log("registered", status=res.get("status"))
                 return

@@ -115,6 +115,20 @@ try:
 except Exception:
     BUILD_HASH = "unknown"
 
+# v0.9.0 运行模式：cdp=网页 GUI 适配器；worker=resident/human_in_loop。落盘以便重启后保持。
+MODE_PATH = Path(__file__).parent / ".board_mode"
+
+
+def _load_mode() -> str:
+    try:
+        value = MODE_PATH.read_text(encoding="utf-8").strip()
+    except Exception:
+        return "worker"
+    return value if value in ("cdp", "worker") else "worker"
+
+
+_MODE: Literal["cdp", "worker"] = _load_mode()  # type: ignore[assignment]
+
 
 # ---------------------------------------------------------------------------
 # Data Models
@@ -144,6 +158,8 @@ class WorkerInfo:
     bridge_version: str | None = None
     # v0.8.0 CDP 等执行适配器上报的细粒度状态（process/cdp/page/phase/ready）
     adapter_state: dict[str, Any] | None = None
+    # v0.9.0 方案隔离：cdp=网页 GUI 适配器；worker=resident/human_in_loop
+    scheme: Literal["cdp", "worker"] = "worker"
 
 
 @dataclass
@@ -232,6 +248,8 @@ class BoardRun:
     events: list[dict[str, Any]] = field(default_factory=list)
     # P0: submit 幂等键 → 首次响应缓存，重复提交直接回放不重复落库
     idempotency: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # v0.9.0 创建时的运行模式快照：切换模式不影响进行中的 run
+    mode: Literal["cdp", "worker"] = "worker"
 
 
 class RegisterWorkerRequest(BaseModel):
@@ -240,6 +258,8 @@ class RegisterWorkerRequest(BaseModel):
     capabilities: list[str] = Field(default_factory=lambda: ["answer", "review", "objection"])
     # v0.4 执行形态：resident_bridge=可无人值守；human_in_loop=只能人工接管（超时立刻通知）
     execution_mode: Literal["resident_bridge", "human_in_loop"] | None = None
+    # v0.9.0 方案隔离：cdp=网页 GUI；worker=resident/human
+    scheme: Literal["cdp", "worker"] | None = None
     bridge_url: str | None = None
 
 
@@ -335,7 +355,7 @@ class CreateRunRequest(BaseModel):
 # FastAPI App & Shared State
 # ---------------------------------------------------------------------------
 
-_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.8.4"}
+_app_kwargs: dict[str, Any] = {"title": "Multi-Agent Task-Queue Controller", "version": "0.9.0"}
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _app_kwargs["telemetry"] = {
         "tracing": False,
@@ -816,7 +836,8 @@ def _evaluate_quorum(run: BoardRun, now: float) -> None:
         return
 
     online_workers = {
-        wid: w for wid, w in _WORKERS.items() if _worker_available(w, now)
+        wid: w for wid, w in _WORKERS.items()
+        if _worker_available(w, now) and w.scheme == run.mode
     }
     absent: list[str] = []
 
@@ -987,6 +1008,8 @@ threading.Thread(target=_bridge_probe_loop, daemon=True).start()
 
 
 def _is_worker_eligible(run: BoardRun, task: TaskItem, worker: WorkerInfo) -> bool:
+    if worker.scheme != run.mode:
+        return False
     if task.status != "pending" or task.stage != run.stage:
         return False
     # v0.4：被隔离（连续失败）的 Worker 不再参与派活，避免拖住整轮
@@ -1344,6 +1367,7 @@ def _serialize_run(run: BoardRun) -> dict[str, Any]:
         "final": asdict(run.final) if run.final else None,
         "objections": [asdict(o) for o in run.objections],
         "output_path": run.output_path,
+        "mode": run.mode,
         "current_blocker": _current_blocker(run, time.time()),
         "current_turn": _current_turn(run),
     }
@@ -1361,6 +1385,7 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
         caps = list(dict.fromkeys(c.strip() for c in req.capabilities if c.strip()))
         existing = _WORKERS.get(req.agent_id.strip())
         mode = req.execution_mode or (existing.execution_mode if existing else "resident_bridge")
+        scheme = req.scheme or (existing.scheme if existing else "worker")
         bridge_url = req.bridge_url if req.bridge_url is not None else (existing.bridge_url if existing else None)
         worker = WorkerInfo(
             agent_id=req.agent_id.strip(),
@@ -1371,9 +1396,10 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
             last_heartbeat=now,
             execution_mode=mode,
             bridge_url=bridge_url,
+            scheme=scheme,
         )
         _WORKERS[worker.agent_id] = worker
-        _gev("worker_registered", agent=worker.agent_id, capabilities=caps, execution_mode=mode)
+        _gev("worker_registered", agent=worker.agent_id, capabilities=caps, execution_mode=mode, scheme=scheme)
         for run in _RUNS.values():
             if run.stage == "waiting_quorum":
                 _evaluate_quorum(run, now)
@@ -1630,6 +1656,8 @@ def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any
     """一个按钮启动带调试端口的浏览器/客户端；已开则直接返回 already。"""
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail="loopback only")
+    if _MODE != "cdp":
+        raise HTTPException(status_code=409, detail="当前是 worker 模式；请先在前端切到 CDP 网页模式")
     if _cdp_alive(req.port):
         return {"ok": True, "already": True, "port": req.port}
     exe = _find_browser_exe()
@@ -1720,6 +1748,8 @@ def cdp_selftest(req: CdpSelftestRequest, request: Request) -> dict[str, Any]:
 def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, Any]:
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail="loopback only")
+    if _MODE != "cdp":
+        raise HTTPException(status_code=409, detail="当前是 worker 模式；请先在前端切到 CDP 网页模式")
     if not _cdp_alive(req.port):
         # 白板重启后浏览器可能被带走：④ 按钮顺手把浏览器拉起来，用户只点一次
         if not req.url:
@@ -1796,6 +1826,7 @@ def list_workers() -> dict[str, Any]:
                 "last_task_at": w.last_task_at,
                 "last_stall_reason": w.last_stall_reason,
                 "execution_mode": w.execution_mode,
+                "scheme": w.scheme,
                 "bridge_url": w.bridge_url,
                 "bridge_ready": w.bridge_ready,
                 "bridge_checked_at": w.bridge_checked_at,
@@ -2207,7 +2238,7 @@ def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "mode": "task_queue_active_workers",
-            "version": "0.8.4",
+            "version": "0.9.0",
             "build": BUILD_HASH,
             "host": HOST,
             "port": PORT,
@@ -2220,7 +2251,32 @@ def health() -> dict[str, Any]:
             "notifications_unacked": sum(1 for n in _NOTIFICATIONS if not n.get("acked")),
             "ack_timeout_sec": ACK_TIMEOUT_SEC,
             "max_task_retries": MAX_TASK_RETRIES,
+            "run_mode": _MODE,
         }
+
+
+class ModeRequest(BaseModel):
+    mode: Literal["cdp", "worker"]
+
+
+@app.get("/mode")
+def get_mode() -> dict[str, Any]:
+    active = sum(1 for r in _RUNS.values() if r.stage not in ("completed", "failed", "paused"))
+    return {"mode": _MODE, "active_runs": active}
+
+
+@app.post("/mode")
+def set_mode(req: ModeRequest) -> dict[str, Any]:
+    """切换前端模式：只影响新 run，不打断进行中的 run（每个 run 创建时快照 mode）。"""
+    global _MODE
+    with _LOCK:
+        _MODE = req.mode
+        try:
+            MODE_PATH.write_text(_MODE, encoding="utf-8")
+        except Exception:
+            pass
+        _gev("mode_switched", mode=_MODE)
+    return {"ok": True, "mode": _MODE}
 
 
 @app.get("/runs/{run_id}/events")
@@ -2483,8 +2539,17 @@ def create_run(req: CreateRunRequest) -> dict[str, Any]:
         max_wall_sec=req.max_wall_sec if req.max_wall_sec is not None else RUN_MAX_WALL_SEC,
         max_tokens=req.max_tokens if req.max_tokens is not None else RUN_MAX_TOKENS,
         started_at=now,
+        mode=_MODE,
     )
     with _LOCK:
+        # 方案隔离：必到/合并者如果登记在另一套方案，直接报错，避免跑到一半才发现
+        for aid in required + ([merger_id] if merger_id else []):
+            w = _WORKERS.get(aid)
+            if w is not None and w.scheme != _MODE:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{aid} 属于 {w.scheme} 模式，当前是 {_MODE} 模式；请先切换模式或换 Agent",
+                )
         _sweep_expired(now)
         _RUNS[run.run_id] = run
         _evaluate_quorum(run, now)
@@ -2540,6 +2605,12 @@ def submit_page() -> str:
     <b>当前登记 Worker 名单：</b>
     <div id="workers">加载中...</div>
   </div>
+  <div class="box" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+    <b>运行模式：</b><span id="mode_now">加载中…</span>
+    <button onclick="setMode('cdp')" style="margin:0;padding:6px 14px;">CDP 网页模式</button>
+    <button onclick="setMode('worker')" style="margin:0;padding:6px 14px;background:#475569;">驻留 Worker 模式</button>
+    <span style="color:#666;font-size:12px;">切换只影响新 run；进行中的 run 不会被改动</span>
+  </div>
   <label>讨论问题</label>
   <textarea id="question" rows="4">如何将这套方案让所有agent知晓以及最终成稿如何保存到obsidian</textarea>
   <label>必到 Agent ID（逗号分隔，留空则按下方最低人数自动匹配在线 Worker）</label>
@@ -2560,6 +2631,7 @@ def submit_page() -> str:
   <button id="submitBtn" onclick="submitRun()">发起讨论</button>
 
   <h2>CDP 接入（网页/套壳客户端）</h2>
+  <div id="cdp_panel">
   <div class="row">
     <div>
       <label>Agent ID</label>
@@ -2591,6 +2663,8 @@ def submit_page() -> str:
   </div>
   <p style="color:#666;font-size:12px;">浏览器起来后先在窗口里登录豆包（只需一次，profile 会记住）；②确认能找到输入框/发送按钮/消息容器；③能拿到回答后再点④。</p>
   <pre id="cdp_out" style="background:#0f172a;color:#d1fae5;padding:10px;border-radius:8px;max-height:320px;overflow:auto;font-size:12px;">点上面的按钮，结果显示在这里。</pre>
+  </div>
+  <p id="run_mode_hint" style="color:#2563eb;font-size:13px;"></p>
   <script>
     async function loadWorkers() {
       const res = await fetch('/workers');
@@ -2601,7 +2675,7 @@ def submit_page() -> str:
         return;
       }
       el.innerHTML = d.workers.map(w =>
-        `<span class="${w.status === 'online' ? (w.ready ? 'online' : 'quarantined') : 'offline'}">[${w.status}${w.ready ? '' : (w.quarantined_until ? '/隔离中' : '/不可用')}] ${w.agent_id}${w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'} (${w.role}: ${w.capabilities.join(',')})${w.fail_streak ? ' 失败' + w.fail_streak : ''}</span>`
+        `<span class="${w.status === 'online' ? (w.ready ? 'online' : 'quarantined') : 'offline'}">[${w.status}${w.ready ? '' : (w.quarantined_until ? '/隔离中' : '/不可用')}] ${w.agent_id}${w.scheme === 'cdp' ? '[CDP]' : '[Worker]'}${w.execution_mode === 'human_in_loop' ? '[需人工]' : '[常驻]'} (${w.role}: ${w.capabilities.join(',')})${w.fail_streak ? ' 失败' + w.fail_streak : ''}</span>`
       ).join(' | ');
     }
     loadWorkers();
@@ -2632,6 +2706,31 @@ def submit_page() -> str:
     }
     loadNotifications();
     setInterval(loadNotifications, 2000);
+
+    let CURRENT_MODE = 'worker';
+    async function loadMode() {
+      try {
+        const d = await (await fetch('/mode')).json();
+        CURRENT_MODE = d.mode;
+        document.getElementById('mode_now').textContent =
+          d.mode === 'cdp' ? 'CDP 网页模式' : '驻留 Worker 模式';
+        document.getElementById('cdp_panel').style.display = d.mode === 'cdp' ? 'block' : 'none';
+        const hint = document.getElementById('run_mode_hint');
+        if (hint) hint.textContent = '本场 run 将使用：' + (d.mode === 'cdp'
+          ? 'CDP 网页模式（只派给 CDP Agent）'
+          : '驻留 Worker 模式（只派给 resident / human Agent）');
+      } catch (e) {}
+    }
+    async function setMode(m) {
+      const res = await fetch('/mode', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode: m})
+      });
+      const d = await res.json();
+      if (!res.ok) { alert(d.detail || '切换失败'); return; }
+      await loadMode();
+    }
+    loadMode();
 
     async function cdpCall(action) {
       const port = parseInt(document.getElementById('cdp_port').value, 10);

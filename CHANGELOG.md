@@ -2,6 +2,30 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-07 凌晨 — v0.9.0 运行模式切换（CDP / 驻留 Worker 隔离）
+
+### 问题
+
+CDP 网页适配器与 resident/human 两套方案混在同一池子里：CDP 面板会自动拉起浏览器、
+CDP worker 和普通 worker 抢同一批任务，前端看不出当前是哪种模式，容易互相干扰。
+
+### 改动
+
+- 前端首页新增「运行模式」切换：**CDP 网页模式** / **驻留 Worker 模式**，
+  当前模式高亮；CDP 接入面板只在 CDP 模式显示；
+- Worker 注册新增 `scheme`（`cdp` / `worker`），cdp_worker 固定上报 `cdp`；
+- 每个 run 创建时快照当前模式；`_is_worker_eligible` 与集结只选同 scheme 的 Agent，
+  切模式**不打断进行中的 run**；
+- 跨方案的必到 Agent / 合并者在创建 run 时直接 400，附清楚提示；
+- worker 模式下 `/cdp/browser/start`、`/cdp/workers/start` 返回 409，不再偷偷拉起浏览器；
+- 模式落盘 `.board_mode`，重启后保持；默认 `worker`（更安全，不自动开浏览器）。
+
+### 验证
+
+测试新增 `V090_MODE_SWITCH_ISOLATION`：worker 模式下把 cdp Agent 设为必到 → 创建 run 直接 400；
+切到 cdp / 切回 worker 均生效。全套 `ALL TESTS PASSED`。
+
+
 ## 2026-12-07 凌晨 — v0.8.4 重试风暴修复
 
 ### 现象

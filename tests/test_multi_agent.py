@@ -646,6 +646,28 @@ def main() -> None:
         assert st1["ready"] is True, st1
         print("V080_ADAPTER_STATE_GATE: YES (ready=false 不参与集结，busy 不等于 offline)")
 
+        # 5.13 v0.9.0：运行模式切换 + 两套方案隔离
+        _, m0 = req_json("GET", "/mode")
+        assert m0["mode"] in ("worker", "cdp"), m0
+        req_json("POST", "/mode", {"mode": "worker"})
+        register("mode_w", ["answer", "review", "objection"])
+        req_json("POST", "/workers/register", {
+            "agent_id": "mode_c", "role": "cdp mode", "capabilities": ["answer"],
+            "execution_mode": "resident_bridge", "scheme": "cdp",
+        })
+        mcode, mbody = req_json("POST", "/runs", {
+            "question": "mode isolation", "required_agents": ["mode_c", "mode_w"],
+            "min_participants": 2, "merger_id": "mode_w", "quorum_timeout_sec": 2,
+        })
+        assert mcode == 400, (mcode, mbody)
+        req_json("POST", "/mode", {"mode": "cdp"})
+        _, m1 = req_json("GET", "/mode")
+        assert m1["mode"] == "cdp", m1
+        req_json("POST", "/mode", {"mode": "worker"})
+        _, m2 = req_json("GET", "/mode")
+        assert m2["mode"] == "worker", m2
+        print("V090_MODE_SWITCH_ISOLATION: YES (跨方案 Agent 直接 400)")
+
         # 5.9b SSE 推送（run 快照 + 通知流）
         _, srun2 = req_json("POST", "/runs", {
             "question": "v050 sse test",

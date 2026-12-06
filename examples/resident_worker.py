@@ -83,6 +83,7 @@ class ResidentWorker:
                     "role": self.role,
                     "capabilities": self.capabilities,
                     "execution_mode": "resident_bridge",
+                    "scheme": "worker",
                 })
                 self.log("registered", status=res.get("status"))
                 return
