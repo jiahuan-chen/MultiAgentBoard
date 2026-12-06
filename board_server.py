@@ -1539,8 +1539,18 @@ _CDP_BROWSERS: dict[int, subprocess.Popen] = {}
 _CDP_WORKERS: dict[str, subprocess.Popen] = {}
 _CDP_LOCK = threading.Lock()
 CDP_BASE = Path(__file__).parent
-# 让浏览器/worker 脱离 board 进程树：board 重启不会把它们一起带走
+# 让浏览器/worker 脱离 board 进程树：board 重启不会把它们一起带走。
+# DSH 的后台任务可能把子进程放进 Job 对象，必须再带 CREATE_BREAKAWAY_FROM_JOB 才能真正脱离；
+# 某些 Job 禁止 breakaway 时会失败，此时退回普通 detached。
 _DETACH_FLAGS = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+_BREAKAWAY_FLAG = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+
+
+def _popen_detached(args: list[str], **kwargs: Any) -> subprocess.Popen:
+    try:
+        return subprocess.Popen(args, creationflags=_DETACH_FLAGS | _BREAKAWAY_FLAG, **kwargs)
+    except OSError:
+        return subprocess.Popen(args, creationflags=_DETACH_FLAGS, **kwargs)
 
 
 def _is_loopback_request(request: Request) -> bool:
@@ -1610,7 +1620,7 @@ def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any
         raise HTTPException(status_code=500, detail="找不到 Edge/Chrome；可用 CDP_BROWSER 指定")
     profile = Path(req.profile) if req.profile else (CDP_BASE / ".cdp-profiles" / f"p{req.port}")
     profile.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen([
+    proc = _popen_detached([
         exe,
         f"--remote-debugging-port={req.port}",
         "--remote-debugging-address=127.0.0.1",
@@ -1618,7 +1628,7 @@ def cdp_browser_start(req: CdpBrowserRequest, request: Request) -> dict[str, Any
         "--no-first-run",
         "--no-default-browser-check",
         req.url,
-    ], cwd=str(CDP_BASE), creationflags=_DETACH_FLAGS)
+    ], cwd=str(CDP_BASE))
     with _CDP_LOCK:
         _CDP_BROWSERS[req.port] = proc
     okay = False
@@ -1713,8 +1723,7 @@ def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, 
     log_dir = CDP_BASE / ".cdp-logs"
     log_dir.mkdir(exist_ok=True)
     log_file = open(log_dir / f"{req.agent_id}.log", "a", encoding="utf-8")
-    proc = subprocess.Popen(args, cwd=str(CDP_BASE), stdout=log_file, stderr=subprocess.STDOUT,
-                            creationflags=_DETACH_FLAGS)
+    proc = _popen_detached(args, cwd=str(CDP_BASE), stdout=log_file, stderr=subprocess.STDOUT)
     with _CDP_LOCK:
         _CDP_WORKERS[req.agent_id] = proc
     return {"ok": True, "pid": proc.pid,
