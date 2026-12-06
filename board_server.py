@@ -1704,7 +1704,12 @@ def cdp_worker_start(req: CdpWorkerStartRequest, request: Request) -> dict[str, 
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail="loopback only")
     if not _cdp_alive(req.port):
-        raise HTTPException(status_code=409, detail=f"端口 {req.port} 没有 CDP（先点①启动浏览器）")
+        # 白板重启后浏览器可能被带走：④ 按钮顺手把浏览器拉起来，用户只点一次
+        if not req.url:
+            raise HTTPException(status_code=409, detail=f"端口 {req.port} 没有 CDP（先点①启动浏览器）")
+        cdp_browser_start(CdpBrowserRequest(port=req.port, url=req.url), request)
+        if not _cdp_alive(req.port):
+            raise HTTPException(status_code=502, detail=f"端口 {req.port} 启动浏览器后仍不可达")
     with _CDP_LOCK:
         old = _CDP_WORKERS.pop(req.agent_id, None)
     if old is not None:
