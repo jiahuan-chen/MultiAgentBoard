@@ -1,4 +1,4 @@
-﻿"""
+"""
 Task-Queue + Active-Worker Local Whiteboard Controller (FastAPI).
 Listens strictly on 127.0.0.1.
 
@@ -2275,6 +2275,16 @@ def set_mode(req: ModeRequest) -> dict[str, Any]:
             MODE_PATH.write_text(_MODE, encoding="utf-8")
         except Exception:
             pass
+        # 切回 worker 模式时停掉面板拉起的 CDP worker，避免它继续挂心跳/抢任务（浏览器保留登录态）
+        if req.mode == "worker":
+            with _CDP_LOCK:
+                procs = list(_CDP_WORKERS.values())
+                _CDP_WORKERS.clear()
+            for proc in procs:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         _gev("mode_switched", mode=_MODE)
     return {"ok": True, "mode": _MODE}
 
