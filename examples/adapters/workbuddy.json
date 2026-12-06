@@ -3,5 +3,6 @@
   "send": "button[aria-label=\"发送\"]",
   "messages": ".cr-markdown",
   "busy_pattern": "停止",
-  "busy_selector": "button[aria-label=\"停止\"]"
+  "busy_selector": "button[aria-label=\"停止\"]",
+  "fresh_url": "https://www.workbuddy.cn/app"
 }

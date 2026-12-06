@@ -420,7 +420,18 @@ class CDPWorker:
                 raise RuntimeError("页面注入失败（#composer/#send 缺失）")
             self.report("generating", detail=f"baseline={baseline}")
             text = self.wait_done(baseline)
-            payload = self._parse_json(text)
+            try:
+                payload = self._parse_json(text)
+            except Exception:
+                # 真实聊天页有时不按 JSON 回复：能无损降级的先降级，评审/异议仍要求结构化
+                if stage == "answering" and len(text.strip()) >= 10:
+                    payload = {"content": text.strip()}
+                    self.log("answer_fallback_text", task_id=task_id)
+                elif stage == "merging" and text.strip():
+                    payload = {"final_answer": text.strip(), "unresolved": [], "confidence": 0.6}
+                    self.log("merge_fallback_text", task_id=task_id)
+                else:
+                    raise
             _post(f"{self.board}/tasks/submit", {
                 "agent_id": self.agent_id, "task_id": task_id, "lease_id": lease_id, "payload": payload,
             })
