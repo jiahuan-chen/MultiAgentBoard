@@ -58,7 +58,7 @@
 
 **P0 数据与可放弃（已实现）**：
 1. `POST /tasks/release`：owner 主动放弃已领任务立即回池，重置 orphan 计时；非 owner/租约不符 409。
-2. submit 幂等键 `idempotency_key`：同 key 重复提交回放首次响应（回放在 status 校验之前），不重复落库。
+2. submit 幂等键 `idempotency_key`：按 `(task_id, agent_id, idempotency_key)` 隔离，同一 Worker 对同一任务的重试回放首次响应（回放在 status 校验之前），不重复落库；其他任务/Worker 复用同 key 不会串回放。
 3. 序列化补字段：`/runs/{id}` tasks 增 `lease_id/lease_expires_at/pending_since`（attempts/orphaned 原有），answers 增 `content_len`。
 4. append-only `events[]` + `GET /runs/{id}/events` + `GET /events`（全局 worker 生命周期）；claim/submit/release/renew/orphan/lease_released/阶段切换/quorum/归档 均记事件。
 

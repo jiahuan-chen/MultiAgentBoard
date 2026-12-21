@@ -787,6 +787,25 @@ def main() -> None:
         assert t0["lease_expires_at"] is not None and t0["attempts"] >= 1, t0
         assert pr["answers"][0]["content_len"] == len("answer from r1"), pr["answers"]
         print("P0_LEASE_SERIALIZED: YES")
+        # 幂等键按任务 + Worker 隔离：同 run 的另一份作答复用同 key 不能拿到 r1 的缓存
+        _, rc_r2 = req_json("POST", "/tasks/claim", {"agent_id": "r2", "run_id": pid})
+        assert rc_r2["has_task"] and rc_r2["task_id"] != rc2["task_id"], rc_r2
+        wrong_code, _ = req_json("POST", "/tasks/submit", {
+            "agent_id": "r2", "task_id": rc2["task_id"], "lease_id": rc_r2["lease_id"],
+            "payload": {"content": "这是 r2 的独立答案，长度足够。"}, "idempotency_key": key,
+        })
+        assert wrong_code == 409, wrong_code
+        r2_submit = {
+            "agent_id": "r2", "task_id": rc_r2["task_id"], "lease_id": rc_r2["lease_id"],
+            "payload": {"content": "这是 r2 的独立答案，长度足够。"}, "idempotency_key": key,
+        }
+        mixed_code, mixed_resp = req_json("POST", "/tasks/submit", r2_submit)
+        assert mixed_code == 200 and mixed_resp["ok"] and mixed_resp["stage"] == "reviewing", (mixed_code, mixed_resp)
+        _, r2_replay = req_json("POST", "/tasks/submit", r2_submit)
+        assert r2_replay == mixed_resp, (r2_replay, mixed_resp)
+        _, pr_scoped = req_json("GET", f"/runs/{pid}")
+        assert len(pr_scoped["answers"]) == 2, pr_scoped["answers"]
+        print("P0_IDEMPOTENCY_SCOPED: YES (same key, different worker/task kept separate; replay and wrong worker checked)")
         _, ev = req_json("GET", f"/runs/{pid}/events")
         kinds = {e["kind"] for e in ev["events"]}
         assert {"claimed", "released", "submitted"}.issubset(kinds), kinds

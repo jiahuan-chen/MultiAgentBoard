@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-21 — 提交幂等键按任务与 Worker 隔离
+
+### 问题
+
+`POST /tasks/submit` 的幂等缓存原先只按 `idempotency_key` 存在 run 上，且回放在任务/租约校验之前。
+同一 Worker 在同一 run 的不同任务复用 key（如补轮再答）时，后一次提交会回放前一次的成功响应，
+实际答案/评审没有落库；其他 Worker 复用同 key 也能命中已缓存任务的响应。
+
+### 修复
+
+- 缓存键改为 `(task_id, agent_id, idempotency_key)`，只允许同一 Worker 对同一任务的重试回放；
+- 回放仍在校验任务状态/租约之前，任务完成后网络重试依然安全、不重复落库；
+- 回归新增 `P0_IDEMPOTENCY_SCOPED`：同 key 跨任务提交正常落库，跨 Worker 请求被拒。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-07 凌晨 — v0.9.0 运行模式切换（CDP / 驻留 Worker 隔离）
 
 ### 问题

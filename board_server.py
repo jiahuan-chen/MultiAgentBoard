@@ -246,8 +246,8 @@ class BoardRun:
     degraded_agents: list[str] = field(default_factory=list)
     # P0: append-only 事件流水（只追加不修改），SSE/遥测/审计的共同数据源
     events: list[dict[str, Any]] = field(default_factory=list)
-    # P0: submit 幂等键 → 首次响应缓存，重复提交直接回放不重复落库
-    idempotency: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # P0: submit 幂等键 → 首次响应缓存；按 (task_id, agent_id, key) 隔离，避免同 run 不同任务串回放
+    idempotency: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     # v0.9.0 创建时的运行模式快照：切换模式不影响进行中的 run
     mode: Literal["cdp", "worker"] = "worker"
 
@@ -2013,9 +2013,12 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
 
         if not target_run or not target_task:
             raise HTTPException(status_code=404, detail="Task not found")
-        # P0 幂等键：同 key 重复提交回放首次结果（即使任务已完成），不重复落库
+        # P0 幂等键：仅同一 Worker 对同一任务的重试可回放（任务完成后网络重试也能拿到首次响应）；
+        # 必须按任务 + Worker 隔离，否则同 run 的其他提交复用 key 会被误当成已提交。
+        idem_key: tuple[str, str, str] | None = None
         if req.idempotency_key:
-            cached = target_run.idempotency.get(req.idempotency_key)
+            idem_key = (target_task.task_id, worker.agent_id, req.idempotency_key)
+            cached = target_run.idempotency.get(idem_key)
             if cached is not None:
                 return cached
         if target_task.status not in ("awaiting_ack", "running") or target_task.assigned_to != worker.agent_id:
@@ -2132,8 +2135,8 @@ def submit_task(req: SubmitTaskRequest) -> dict[str, Any]:
             "stage": target_run.stage,
             "output_path": target_run.output_path,
         }
-        if req.idempotency_key:
-            target_run.idempotency[req.idempotency_key] = resp
+        if idem_key is not None:
+            target_run.idempotency[idem_key] = resp
         return resp
 
 

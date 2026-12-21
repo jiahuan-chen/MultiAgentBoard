@@ -37,7 +37,7 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `POST /workers/{agent_id}/mode` `{execution_mode, bridge_url?}`：人工标注“常驻/需人工接管”
 - `POST /tasks/claim` `{agent_id, run_id?, wait_sec?}` → `{has_task, task_id, lease_id, run_id, stage, status, ack_deadline, ack_timeout_sec, exec_timeout_sec, attempts, payload}`；claim 后状态是 `awaiting_ack`，`wait_sec` 支持长轮询
 - `POST /tasks/ack` `{agent_id, task_id, lease_id}`：ACK 后进入 `running` 并按阶段开始执行计时
-- `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?, tokens?}`：幂等键同 key 重复提交回放首次结果；`awaiting_ack` 提交视为隐式 ACK；answering 阶段过短（<`MIN_ANSWER_CHARS`，默认 10）或与同 run 重复会被质量闸门 422，累计 2 次转 stall；`tokens` 可选上报消耗
+- `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?, tokens?}`：幂等键按 `(task_id, agent_id, idempotency_key)` 隔离，同一 Worker 对同一任务的重试回放首次结果（任务完成后仍可重试），不会串到同 run 的其他任务/Worker；`awaiting_ack` 提交视为隐式 ACK；answering 阶段过短（<`MIN_ANSWER_CHARS`，默认 10）或与同 run 重复会被质量闸门 422，累计 2 次转 stall；`tokens` 可选上报消耗
 - `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期 ACK 截止/执行租约，不限次数
 - `POST /tasks/release` `{agent_id, task_id, lease_id}`：P0 主动放弃已领任务立即回池，不必等租约到期
 - `POST /runs` `{question, required_agents[], min_participants, merger_id, quorum_timeout_sec, task_lease_sec, rubric[], require_unattended?, max_wall_sec?, max_tokens?}`：`require_unattended=true` 时 human_in_loop 成员会被拒绝并点名（v0.4.3）；预算默认 `RUN_MAX_WALL_SEC=7200` 秒 / `RUN_MAX_TOKENS=2000000`，超限自动暂停并告警（v0.4.4）；**`task_lease_sec` 自 v0.6.1 deprecated、不再生效**（计时由 `ACK_TIMEOUT_SEC` + `EXEC_TIMEOUT_*` 决定），仅为兼容保留
