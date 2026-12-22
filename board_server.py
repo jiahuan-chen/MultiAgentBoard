@@ -1978,7 +1978,8 @@ def ack_task(req: AckTaskRequest) -> dict[str, Any]:
         target_task.running_since = now
         target_task.lease_expires_at = now + _exec_timeout(target_task.stage)
         worker.last_ack_at = now
-        worker.fail_streak = 0
+        # ACK 只代表开始执行，不代表成功；fail_streak 仅在 submit 成功后清零，
+        # 避免 Worker 每次领取都 ACK、随后超时，却靠 ACK 逃避隔离。
         _ev(target_run, "acked", task=target_task.task_id, agent=worker.agent_id,
             lease_expires_at=target_task.lease_expires_at)
         return {

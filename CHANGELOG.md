@@ -2,6 +2,23 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-22 — ACK 不再清零失败计数，避免反复超时逃避隔离
+
+### 问题
+
+`POST /tasks/ack` 成功时会把 `worker.fail_streak` 清零。Worker 每次领取后先 ACK、再执行超时，
+就会被当成已恢复，连续失败永远到不了 `QUARANTINE_FAIL_THRESHOLD`，可反复拖到超时而不被隔离。
+
+### 修复
+
+- ACK 只代表开始执行，不再清零 `fail_streak`；仅在 submit 成功后清零，人工 resume 仍可解除隔离；
+- 回归 `V04_QUARANTINE` 改为每次重试都先 ACK 再超时，仍能累计 3 次失败并进入隔离。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-21 — 提交幂等键按任务与 Worker 隔离
 
 ### 问题

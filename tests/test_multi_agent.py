@@ -289,17 +289,21 @@ def main() -> None:
         assert vt["current_turn"]["label"].startswith("answering（"), vt.get("current_turn")
         print("V042_CURRENT_TURN:", vt["current_turn"]["label"])
 
-        # v2 连超 3 次（exec + ack + ack）→ blocked；v2 是必到成员 → run 暂停
+        # v2 每次领取都 ACK 但仍执行超时 3 次 → blocked；ACK 不能清零失败计数
         _, c2 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert c2["has_task"], c2
         req_json("POST", "/tasks/ack", {"agent_id": "v2", "task_id": c2["task_id"], "lease_id": c2["lease_id"]})
         time.sleep(4.5)  # 执行超时
         _, c3 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert c3["has_task"] and c3["attempts"] == 2, c3
-        time.sleep(3.0)  # ACK 超时 → 重试 #2
+        _, a3 = req_json("POST", "/tasks/ack", {"agent_id": "v2", "task_id": c3["task_id"], "lease_id": c3["lease_id"]})
+        assert a3["ok"] and a3["status"] == "running", a3
+        time.sleep(3.0)  # 已 ACK 仍执行超时 → 重试 #2，失败计数继续累计
         _, c4 = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert c4["has_task"] and c4["attempts"] == 3, c4
-        time.sleep(3.0)  # ACK 超时 → 重试耗尽 → blocked
+        _, a4 = req_json("POST", "/tasks/ack", {"agent_id": "v2", "task_id": c4["task_id"], "lease_id": c4["lease_id"]})
+        assert a4["ok"] and a4["status"] == "running", a4
+        time.sleep(3.0)  # 再次 ACK 后仍超时 → 重试耗尽 → blocked + 隔离
         _, vr = req_json("GET", f"/runs/{vid}")
         blocked = [t for t in vr["tasks"] if t["status"] == "blocked"]
         assert blocked, vr
@@ -317,9 +321,10 @@ def main() -> None:
         _, wl = req_json("GET", "/workers")
         v2w = next(w for w in wl["workers"] if w["agent_id"] == "v2")
         assert v2w["ready"] is False and v2w["quarantined_until"], v2w
+        assert v2w["fail_streak"] == 3, v2w
         _, qc = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert qc.get("reason") == "quarantined", qc
-        print("V04_QUARANTINE: YES (fail_streak=%s)" % v2w["fail_streak"])
+        print("V04_QUARANTINE: YES (fail_streak=%s, ACK did not reset failures)" % v2w["fail_streak"])
 
         # 恢复：blocked 任务重置可重试，隔离解除
         _, rs = req_json("POST", f"/runs/{vid}/resume")
