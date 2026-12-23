@@ -35,7 +35,7 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `POST /workers/register` `{agent_id, role, capabilities[], execution_mode?, bridge_url?}`，能力：`answer / review / merge / objection`；`execution_mode=resident_bridge|human_in_loop`
 - `POST /workers/heartbeat` `{agent_id}`，间隔须小于 TTL（心跳只证明连接在，不代表能接题）
 - `POST /workers/{agent_id}/mode` `{execution_mode, bridge_url?}`：人工标注“常驻/需人工接管”
-- `POST /tasks/claim` `{agent_id, run_id?, wait_sec?}` → `{has_task, task_id, lease_id, run_id, stage, status, ack_deadline, ack_timeout_sec, exec_timeout_sec, attempts, payload}`；claim 后状态是 `awaiting_ack`，`wait_sec` 支持长轮询
+- `POST /tasks/claim` `{agent_id, run_id?, wait_sec?}` → `{has_task, task_id, lease_id, run_id, stage, status, ack_deadline, ack_timeout_sec, exec_timeout_sec, attempts, payload}`；claim 后状态是 `awaiting_ack`，`wait_sec` 支持长轮询；明确传了 `run_id` 就只在该 run 内领取，不存在时不回退到其他 run（返回 `has_task=false, reason=run_not_found`）
 - `POST /tasks/ack` `{agent_id, task_id, lease_id}`：ACK 后进入 `running` 并按阶段开始执行计时
 - `POST /tasks/submit` `{agent_id, task_id, lease_id, payload, idempotency_key?, tokens?}`：幂等键按 `(task_id, agent_id, idempotency_key)` 隔离，同一 Worker 对同一任务的重试回放首次结果（任务完成后仍可重试），不会串到同 run 的其他任务/Worker；`awaiting_ack` 提交视为隐式 ACK；answering 阶段过短（<`MIN_ANSWER_CHARS`，默认 10）或与同 run 重复会被质量闸门 422，累计 2 次转 stall；`tokens` 可选上报消耗
 - `POST /tasks/renew` `{agent_id, task_id, lease_id, extend_sec?}`：续期 ACK 截止/执行租约，不限次数

@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-23 — 指定不存在的 run_id 领取任务时不再回退到其他 run
+
+### 问题
+
+`POST /tasks/claim` 只在 `run_id` 存在于 `_RUNS` 时限定到该 run，否则落到全部 run。
+Worker 指定了不存在的 `run_id`（写错或 run 已清理）时，会从其他 run 领走任务，
+破坏 run 作用域，也让调用方误以为该任务属于自己指定的 run。
+
+### 修复
+
+- 明确传入 `run_id` 时只查该 run；不存在返回 `{"has_task": false, "reason": "run_not_found"}`；
+- 不传 `run_id` 仍保持原有的全局领取行为；
+- 回归新增 `P0_CLAIM_RUN_SCOPE`：用不存在的 run_id 领取不返回任务，原 run 的任务保持 `pending`。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-22 — ACK 不再清零失败计数，避免反复超时逃避隔离
 
 ### 问题

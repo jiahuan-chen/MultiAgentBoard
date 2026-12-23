@@ -771,6 +771,11 @@ def main() -> None:
             "merger_id": "rm", "quorum_timeout_sec": 5.0, "task_lease_sec": 30.0,
         })
         pid = prun["run_id"]
+        _, stray_claim = req_json("POST", "/tasks/claim", {"agent_id": "r1", "run_id": "no-such-run"})
+        assert stray_claim.get("has_task") is False and stray_claim.get("reason") == "run_not_found", stray_claim
+        _, still_pending = req_json("GET", f"/runs/{pid}")
+        assert all(t["status"] == "pending" for t in still_pending["tasks"] if t["stage"] == "answering"), still_pending["tasks"]
+        print("P0_CLAIM_RUN_SCOPE: YES (unknown run_id did not fall back to other runs)")
         _, rc = req_json("POST", "/tasks/claim", {"agent_id": "r1", "run_id": pid})
         assert rc["has_task"]
         bad_code, _ = req_json("POST", "/tasks/release", {"agent_id": "r2", "task_id": rc["task_id"], "lease_id": rc["lease_id"]})

@@ -1901,7 +1901,14 @@ def _claim_once(agent_id: str, run_id: str | None) -> dict[str, Any]:
                 "fail_streak": worker.fail_streak,
             }
 
-        runs = [_RUNS[run_id]] if run_id and run_id in _RUNS else list(_RUNS.values())
+        if run_id:
+            scoped_run = _RUNS.get(run_id)
+            if scoped_run is None:
+                # 明确指定 run_id 时只在该 run 内领取；不存在就返回空，不能回退到其他 run。
+                return {"has_task": False, "reason": "run_not_found"}
+            runs = [scoped_run]
+        else:
+            runs = list(_RUNS.values())
         for run in runs:
             if run.stage in ("waiting_quorum", "completed", "failed", "paused"):
                 continue
