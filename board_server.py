@@ -379,7 +379,7 @@ _NOTIFICATIONS: list[dict[str, Any]] = []
 # v0.6.0 P2 控制面审计（只追加）
 _COMMAND_AUDIT: list[dict[str, Any]] = []
 # v0.6.1 cmd_id 幂等缓存（防重复点击/网络重试重复执行）
-_COMMAND_CACHE: dict[str, dict[str, Any]] = {}
+_COMMAND_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 # P3: 静态 worker 注册表文件
 REGISTRY_PATH = Path(os.getenv("WORKER_REGISTRY", str(Path(__file__).parent / "workers_registry.json")))
 
@@ -1476,9 +1476,13 @@ def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
     """
     cmd_id = req.cmd_id or uuid.uuid4().hex[:10]
     now = time.time()
+    cache_key = (agent_id, cmd_id)
     with _LOCK:
-        cached = _COMMAND_CACHE.get(cmd_id)
+        cached = _COMMAND_CACHE.get(cache_key)
         if cached is not None and now - cached["ts"] < COMMAND_CACHE_TTL_SEC:
+            if cached["response"].get("cmd") != req.cmd:
+                _record_command(agent_id, req.cmd, cmd_id, False, {"error": "cmd_id_conflict"})
+                raise HTTPException(status_code=409, detail="cmd_id already used for a different command")
             return cached["response"]
     if req.cmd not in BRIDGE_COMMANDS:
         _record_command(agent_id, req.cmd, cmd_id, False, {"error": "bad_cmd"})
@@ -1534,7 +1538,7 @@ def worker_command(agent_id: str, req: WorkerCommandRequest) -> dict[str, Any]:
     _record_command(agent_id, req.cmd, cmd_id, ok, receipt)
     with _LOCK:
         w.last_receipt = receipt
-        _COMMAND_CACHE[cmd_id] = {"ts": now, "response": response}
+        _COMMAND_CACHE[cache_key] = {"ts": now, "response": response}
         if len(_COMMAND_CACHE) > 500:  # 简单修剪，防止无界增长
             cutoff = now - COMMAND_CACHE_TTL_SEC
             for key in [k for k, v in _COMMAND_CACHE.items() if v["ts"] < cutoff]:

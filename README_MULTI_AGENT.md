@@ -52,7 +52,7 @@ v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSW
 - `POST /workers/{agent_id}/command` `{cmd, cmd_id?, params?}`（v0.6.0 P2 / v0.6.1 加固）：向 worker 的本地 bridge 下发
   `pause_claiming / resume_claiming / force_heartbeat / offline / reclaim / status`；
   仅允许 loopback `bridge_url`，需 `X-Bridge-Token`；**回执签名必填**并校验 `applied_at` 新鲜度（`RECEIPT_MAX_AGE_SEC`，默认 300s）；
-  `cmd_id` 在 `COMMAND_CACHE_TTL_SEC`（默认 600s）内幂等回放；400/404/409 也写审计
+  `cmd_id` 按 `(agent_id, cmd_id)` 在 `COMMAND_CACHE_TTL_SEC`（默认 600s）内幂等回放，同一 Worker 拿同一 id 发不同 `cmd` 返回 409，不串到其他 Worker；400/404/409 也写审计
 - `GET /workers/{agent_id}/commands`：指令审计；`GET /workers/{agent_id}/bridge`：bridge 健康探测
 
 - `GET /notifications`（`?since=`/`?unacked_only=`）、`POST /notifications/{id}/ack`：v0.4 阻塞通知（网页红点/声音/桌面通知同源）；v0.4.3 起同任务同原因去重、任务提交后自动 ack；v0.4.4 起带 `level`（1 重试 / 2 阻塞 / 3 需人工或预算）与 `NOTIFY_COOLDOWN_SEC`（默认 120s）冷却，等级升高立即再报

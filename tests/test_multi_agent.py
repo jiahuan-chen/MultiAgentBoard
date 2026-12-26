@@ -555,6 +555,15 @@ def main() -> None:
             bstate = json.loads(r.read().decode())
         assert bstate["state"]["reclaim_seq"] == 1, bstate
         print("V061_CMD_IDEMPOTENT: YES (reclaim_seq=1)")
+        # cmd_id 必须按 Worker 隔离；否则另一 Worker 复用同 id 只会拿到上面的缓存响应。
+        cc1, rr1 = req_json("POST", "/workers/bw1/command", {"cmd": "reclaim", "cmd_id": same_id})
+        assert cc1 == 200 and rr1["ok"] and rr1["agent_id"] == "bw1" and rr1["cmd_id"] == same_id, (cc1, rr1)
+        with urllib.request.urlopen("http://127.0.0.1:8977/status", timeout=2) as r:
+            bstate1 = json.loads(r.read().decode())
+        assert bstate1["state"]["reclaim_seq"] == 1, bstate1
+        conflict_code, _ = req_json("POST", "/workers/bw2/command", {"cmd": "pause_claiming", "cmd_id": same_id})
+        assert conflict_code == 409, conflict_code
+        print("V061_CMD_ID_SCOPED: YES (cmd_id scoped by worker; same cmd_id with different cmd -> 409)")
 
         req_json("POST", "/workers/bw2/command", {"cmd": "offline"})
         deadline = time.time() + 12

@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-26 — 控制指令 cmd_id 幂等缓存按 Worker 隔离
+
+### 问题
+
+`POST /workers/{agent_id}/command` 的 `_COMMAND_CACHE` 只按 `cmd_id` 索引，而且回放在 Worker/指令校验之前。
+两个 Worker 若各自使用相同 `cmd_id`，后一个请求会拿到前一个 Worker 的缓存回执，自己的 bridge 根本没收到指令；
+同一 Worker 复用 `cmd_id` 发不同指令也会静默回放旧响应。
+
+### 修复
+
+- 缓存键改为 `(agent_id, cmd_id)`；同一 Worker 用同一 `cmd_id` 发不同 `cmd` 明确返回 409，并记录审计；
+- 同 Worker 重试同一条指令仍在 `COMMAND_CACHE_TTL_SEC` 内回放首次回执、不重复执行。
+- 回归 `V061_CMD_ID_SCOPED`：同一 id 在两个 bridge 上各执行一次；同 id 不同 cmd 返回 409。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-23 — 指定不存在的 run_id 领取任务时不再回退到其他 run
 
 ### 问题
