@@ -1897,10 +1897,18 @@ def _claim_once(agent_id: str, run_id: str | None) -> dict[str, Any]:
         if not worker or worker.status != "online":
             raise HTTPException(status_code=403, detail="Worker must be registered and online")
         if not _worker_available(worker, now):
-            # v0.4：连续超时的 Worker 已被隔离，不再派活
+            # 只有真正被隔离才报 quarantined；bridge 暂停/适配器忙不是隔离，不能误报原因。
+            if worker.quarantined_until is not None and now < worker.quarantined_until:
+                reason = "quarantined"
+            elif worker.bridge_ready is False:
+                reason = "bridge_not_ready"
+            elif worker.adapter_state is not None and worker.adapter_state.get("ready") is False:
+                reason = "adapter_not_ready"
+            else:
+                reason = "not_ready"
             return {
                 "has_task": False,
-                "reason": "quarantined",
+                "reason": reason,
                 "quarantined_until": worker.quarantined_until,
                 "fail_streak": worker.fail_streak,
             }

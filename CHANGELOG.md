@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-27 — 未就绪的 Worker 领取任务不再误报为 quarantined
+
+### 问题
+
+`POST /tasks/claim` 原先只要 `_worker_available(..., for_dispatch=True)` 为假就一律返回
+`reason=quarantined`。但适配器 busy（`adapter_state.ready=False`）或控制桥暂停也会让该函数返回假，
+此时 `quarantined_until` 为空、`fail_streak=0`，Worker 却收到“已被隔离”的错误原因，误导排障与重试判断。
+
+### 修复
+
+- 仅当隔离期确实有效时返回 `reason=quarantined`；
+- 适配器明确未就绪返回 `adapter_not_ready`，控制桥未就绪返回 `bridge_not_ready`，其他情况返回 `not_ready`；
+- 回归 `V080_CLAIM_NOT_READY_REASON`：busy 的适配器领取得到 `adapter_not_ready`，且无隔离时间/失败计数。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-26 — 控制指令 cmd_id 幂等缓存按 Worker 隔离
 
 ### 问题

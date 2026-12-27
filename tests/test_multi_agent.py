@@ -645,6 +645,10 @@ def main() -> None:
         _, wl = req_json("GET", "/workers")
         adw = next(x for x in wl["workers"] if x["agent_id"] == "adw")
         assert adw["status"] == "online" and adw["ready"] is False, adw
+        _, busy_claim = req_json("POST", "/tasks/claim", {"agent_id": "adw"})
+        assert busy_claim.get("has_task") is False and busy_claim.get("reason") == "adapter_not_ready", busy_claim
+        assert busy_claim.get("quarantined_until") is None and busy_claim.get("fail_streak") == 0, busy_claim
+        print("V080_CLAIM_NOT_READY_REASON: YES (adapter busy != quarantined)")
         register("gate1", ["answer", "review", "objection"])
         register("gatem", ["merge"])
         _, grun2 = req_json("POST", "/runs", {
