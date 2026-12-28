@@ -27,7 +27,7 @@ python tests\test_multi_agent.py    # 回归测试（8766 + 临时目录，不�
 ```
 
 环境变量：`BOARD_PORT`（默认 8765）、`OBSIDIAN_INBOX_DIR`（默认 `D:\Documents\knowledge\inbox`）、`HEARTBEAT_TTL_SEC`（默认 15）、`ORPHAN_AFTER_SEC`（优先任务未领取多久孤儿化，默认 30）、`SUPPLEMENT_GAP_THRESHOLD`（补轮触发的 Top2 绝对分差阈值，默认 0.5 分）、`SUPPLEMENT_CONF_THRESHOLD`（补轮触发的置信度阈值，默认 0.80）、`WORKER_REGISTRY`（P3 注册表文件路径，默认项目内 `workers_registry.json`）。
-v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSWERING/REVIEWING/MERGING/OBJECTING`（默认 900/600/600/300）、`MAX_TASK_RETRIES`（默认 2）、`QUARANTINE_FAIL_THRESHOLD`（默认 = 重试+1 = 3）、`QUARANTINE_SEC`（默认 300）、`DESKTOP_NOTIFY`（默认 1，置 0 关桌面通知）。
+v0.4 监督器：`ACK_TIMEOUT_SEC`（默认 30，等 ACK）、`EXEC_TIMEOUT_ANSWERING/REVIEWING/MERGING/OBJECTING`（默认 900/600/600/300）、`MAX_TASK_RETRIES`（默认 1，即共 2 次领取机会）、`QUARANTINE_FAIL_THRESHOLD`（默认 3，独立阈值，不随重试次数自动变化）、`QUARANTINE_SEC`（默认 300）、`DESKTOP_NOTIFY`（默认 1，置 0 关桌面通知）。
 内置 Worker 需要 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL`。
 
 ## HTTP 协议
@@ -136,13 +136,13 @@ python examples\resident_worker.py --agent-id dsh_res --role "DSH 驻留" `
 ```
 pending ──claim──> awaiting_ack ──ack──> running ──submit──> completed
                       │                    │
-                      └── ACK 超时/掉线 ───┴── 重试(≤2) ──> blocked ──> 通知 + 暂停/降级
+                      └── ACK 超时/掉线 ───┴── 重试(≤MAX_TASK_RETRIES，默认 1) ──> blocked ──> 通知 + 暂停/降级
                                                              dropped（非必到成员且人数够，降级剔除）
 ```
 
 - 监督器每秒检查：ACK 超时、执行超时、掉线、被隔离，统一处理；`blocked` 不会被重派。
 - 必到成员阻塞 → run `paused`（人工 `/runs/{id}/resume`）；非必到成员阻塞 → 剩余人数 ≥ `min_participants` 则降级继续，否则暂停。
-- 连续失败达阈值的 Worker 被隔离（默认 300s），不再拖住整轮；`human_in_loop` 的 Agent 不重试，首个超时即通知“需人工接管”。
+- 连续失败达阈值的 Worker 被隔离（`QUARANTINE_FAIL_THRESHOLD` 默认 3，独立于重试次数；默认 300s），不再拖住整轮；`human_in_loop` 的 Agent 不重试，首个超时即通知“需人工接管”。
 
 ## 阶段与 payload
 
