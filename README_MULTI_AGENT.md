@@ -142,7 +142,7 @@ pending ──claim──> awaiting_ack ──ack──> running ──submit─
 
 - 监督器每秒检查：ACK 超时、执行超时、掉线、被隔离，统一处理；`blocked` 不会被重派。
 - 必到成员阻塞 → run `paused`（人工 `/runs/{id}/resume`）；非必到成员阻塞 → 剩余人数 ≥ `min_participants` 则降级继续，否则暂停。
-- 连续失败达阈值的 Worker 被隔离（`QUARANTINE_FAIL_THRESHOLD` 默认 3，独立于重试次数；默认 300s），不再拖住整轮；`human_in_loop` 的 Agent 不重试，首个超时即通知“需人工接管”。
+- 连续失败达阈值的 Worker 被隔离（`QUARANTINE_FAIL_THRESHOLD` 默认 3，独立于重试次数；默认 300s），不再拖住整轮；心跳或重新注册不清除隔离截止时间与失败计数，只有成功提交才清零 `fail_streak`，人工 `/runs/{id}/resume` 可提前解除隔离；`human_in_loop` 的 Agent 不重试，首个超时即通知“需人工接管”。
 
 ## 阶段与 payload
 

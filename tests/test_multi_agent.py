@@ -325,6 +325,14 @@ def main() -> None:
         _, qc = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert qc.get("reason") == "quarantined", qc
         print("V04_QUARANTINE: YES (fail_streak=%s, ACK did not reset failures)" % v2w["fail_streak"])
+        # 重新注册不能用来洗掉服务端隔离与失败计数。
+        register("v2", ["answer", "review", "objection"])
+        _, wl_re = req_json("GET", "/workers")
+        v2_re = next(w for w in wl_re["workers"] if w["agent_id"] == "v2")
+        assert v2_re["ready"] is False and v2_re["quarantined_until"] and v2_re["fail_streak"] == 3, v2_re
+        _, qc_re = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
+        assert qc_re.get("reason") == "quarantined", qc_re
+        print("V04_REQUARANTINE_RE_REGISTER: YES (re-register kept isolation and fail_streak=3)")
 
         # 恢复：blocked 任务重置可重试，隔离解除
         _, rs = req_json("POST", f"/runs/{vid}/resume")

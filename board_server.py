@@ -1398,6 +1398,10 @@ def register_worker(req: RegisterWorkerRequest) -> dict[str, Any]:
             bridge_url=bridge_url,
             scheme=scheme,
         )
+        if existing is not None:
+            # 重新注册只刷新身份与在线状态，不洗掉服务端记录的失败/隔离惩罚。
+            worker.fail_streak = existing.fail_streak
+            worker.quarantined_until = existing.quarantined_until
         _WORKERS[worker.agent_id] = worker
         _gev("worker_registered", agent=worker.agent_id, capabilities=caps, execution_mode=mode, scheme=scheme)
         for run in _RUNS.values():

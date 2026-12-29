@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-29 — 重新注册不再清零失败计数与隔离
+
+### 问题
+
+`POST /workers/register` 每次都会用默认值新建 `WorkerInfo`。已因连续超时被隔离的 Worker
+只要重新调一次注册接口，`fail_streak` 和 `quarantined_until` 就被清零，立刻恢复 `ready`，
+可以绕过 `QUARANTINE_SEC` 的隔离窗口继续接题。
+
+### 修复
+
+- 同一 `agent_id` 重新注册时保留服务端已有的 `fail_streak` 与 `quarantined_until`；
+- 重新注册/心跳只刷新在线状态，成功提交才清零失败计数，人工 `/runs/{id}/resume` 仍可解除隔离；
+- 回归 `V04_REQUARANTINE_RE_REGISTER`：被隔离的 `v2` 重新注册后仍 `ready=false`、`fail_streak=3`，领取返回 `quarantined`。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-28 — 修正 README 中过时的重试与隔离默认值
 
 ### 问题
