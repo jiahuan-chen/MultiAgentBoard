@@ -447,8 +447,12 @@ def _worker_available(w: WorkerInfo | None, now: float | None = None, for_dispat
     ts = now if now is not None else time.time()
     if w is None or w.status != "online":
         return False
-    if w.quarantined_until is not None and ts < w.quarantined_until:
-        return False
+    if w.quarantined_until is not None:
+        if ts < w.quarantined_until:
+            return False
+        # 隔离已到期：清掉过期时间戳，避免 /workers 与页面继续把可用 Worker 显示成“隔离中”。
+        # fail_streak 保留，仍由成功提交清零，防止再次失败时重新获得完整隔离宽限。
+        w.quarantined_until = None
     if w.bridge_ready is False:
         return False
     if for_dispatch and w.adapter_state is not None and w.adapter_state.get("ready") is False:

@@ -103,6 +103,7 @@ def main() -> None:
     env["BOARD_PORT"] = str(PORT)
     env["OBSIDIAN_INBOX_DIR"] = str(inbox)
     env["ORPHAN_AFTER_SEC"] = "2.0"  # 加速孤儿化测试
+    env["QUARANTINE_SEC"] = "3.0"     # 加速隔离到期清理测试
     env["MAX_TASK_RETRIES"] = "2"    # 测试沿用 2 次重试断言；生产默认 1
     # P3: 测试用静态注册表（落 .test_tmp，不出文件夹）
     reg_path = tmp_root / "registry.json"
@@ -333,6 +334,11 @@ def main() -> None:
         _, qc_re = req_json("POST", "/tasks/claim", {"agent_id": "v2", "run_id": vid})
         assert qc_re.get("reason") == "quarantined", qc_re
         print("V04_REQUARANTINE_RE_REGISTER: YES (re-register kept isolation and fail_streak=3)")
+        time.sleep(3.2)  # 隔离到期：应自动清理过期时间戳，而不是继续显示“隔离中”
+        _, wl_expired = req_json("GET", "/workers")
+        v2_expired = next(w for w in wl_expired["workers"] if w["agent_id"] == "v2")
+        assert v2_expired["ready"] is True and v2_expired["quarantined_until"] is None, v2_expired
+        print("V04_QUARANTINE_EXPIRED_CLEARED: YES (ready=true, stale quarantined_until cleared)")
 
         # 恢复：blocked 任务重置可重试，隔离解除
         _, rs = req_json("POST", f"/runs/{vid}/resume")

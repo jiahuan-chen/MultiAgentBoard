@@ -2,6 +2,25 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-30 — 隔离到期后清除过期的 quarantined_until
+
+### 问题
+
+`_worker_available` 在 `now >= quarantined_until` 时已判定 Worker 可用，但没有清除这个时间戳。
+于是隔离到期后 `/workers` 仍返回旧的 `quarantined_until`，前端继续显示“隔离中”，
+即使 Worker 已重新可派活；成功提交也只清零 `fail_streak`，不会清理该字段。
+
+### 修复
+
+- 可用性判断确认隔离已到期时清除 `worker.quarantined_until`，保留 `fail_streak` 供后续失败累计；
+- 有效隔离期内行为不变，`/workers.quarantined` 与 `ready` 的判定保持一致；
+- 回归 `V04_QUARANTINE_EXPIRED_CLEARED`：测试把隔离期压到 3 秒，到期后 `ready=true` 且 `quarantined_until=null`。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-29 — 重新注册不再清零失败计数与隔离
 
 ### 问题
