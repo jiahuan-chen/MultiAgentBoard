@@ -988,24 +988,28 @@ def _bridge_probe_loop() -> None:
         for aid, url in targets:
             ready: bool | None = None
             version: str | None = None
+            probe_ok = False
             try:
                 with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=2) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 ready = not (bool(data.get("paused")) or bool(data.get("offline")))
                 version = data.get("version") or data.get("bridge_version")
+                probe_ok = True
             except Exception:
-                ready = None
+                probe_ok = False
             with _LOCK:
                 worker = _WORKERS.get(aid)
                 if worker is None:
                     continue
-                changed = worker.bridge_ready != ready
-                worker.bridge_ready = ready
+                if probe_ok:
+                    changed = worker.bridge_ready != ready
+                    worker.bridge_ready = ready
+                    if changed:
+                        _gev("worker_bridge_health", agent=aid, ready=ready)
+                # 探测失败保留上次投影（尤其不能把已确认的 paused/offline=False 抹成 None）。
                 worker.bridge_checked_at = time.time()
                 if version:
                     worker.bridge_version = str(version)
-                if changed:
-                    _gev("worker_bridge_health", agent=aid, ready=ready)
 
 
 threading.Thread(target=_bridge_probe_loop, daemon=True).start()

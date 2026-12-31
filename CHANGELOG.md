@@ -2,6 +2,26 @@
 
 > 接手者阅读顺序：`HANDOFF.md`（方案对照与剩余工作）→ `README_MULTI_AGENT.md`（协议与运行）→ 本文件（历次改动）。
 
+## 2026-12-31 — bridge 探测失败时保留上次 ready 投影
+
+### 问题
+
+`_bridge_probe_loop` 的注释约定探测失败保持上次值，但异常分支把局部 `ready` 设为 `None` 后仍写回
+`worker.bridge_ready`。已确认暂停（`bridge_ready=False`）的 bridge 一旦探测超时/退出，
+该字段就被抹成 `None`，`_worker_available` 于是把仍暂停的 Worker 重新判为可派活。
+
+### 修复
+
+- 仅在 health 探测成功时更新 `bridge_ready`（及对应全局事件），失败保留上次投影；
+- 探测失败仍更新 `bridge_checked_at`，方便判断最近尝试时间；
+- 回归 `V061_BRIDGE_PROBE_FAILURE_PRESERVES_READY`：将已暂停的 bw1 的 bridge 进程停掉并保持心跳，
+  等到下一轮探测后断言 `bridge_ready` 与 `ready` 仍为 `False`。
+
+### 验证
+
+`python tests/test_multi_agent.py` 基线及修改后均 exit 0、`ALL TESTS PASSED`。
+
+
 ## 2026-12-30 — 隔离到期后清除过期的 quarantined_until
 
 ### 问题

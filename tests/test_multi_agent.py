@@ -599,6 +599,32 @@ def main() -> None:
             time.sleep(0.5)
         assert w2.get("ready") is True, w2
         print("V061_BRIDGE_READY_PROJECTION: YES")
+        # 探测失败（bridge 已停）必须保留上次 bridge_ready=False，不能把暂停 Worker 放回 ready 池。
+        deadline = time.time() + 12
+        w1 = {}
+        while time.time() < deadline:
+            req_json("POST", "/workers/heartbeat", {"agent_id": "bw1"})
+            _, wl = req_json("GET", "/workers")
+            w1 = next(w for w in wl["workers"] if w["agent_id"] == "bw1")
+            if w1.get("bridge_ready") is False and w1.get("ready") is False:
+                break
+            time.sleep(0.5)
+        assert w1.get("bridge_ready") is False and w1.get("ready") is False, w1
+        checked_before = w1["bridge_checked_at"]
+        bridge1.terminate()
+        bridge1.wait(timeout=3)
+        req_json("POST", "/workers/heartbeat", {"agent_id": "bw1"})
+        deadline = time.time() + 12
+        w1_after = {}
+        while time.time() < deadline:
+            _, wl = req_json("GET", "/workers")
+            w1_after = next(w for w in wl["workers"] if w["agent_id"] == "bw1")
+            if w1_after.get("bridge_checked_at") != checked_before:
+                break
+            time.sleep(0.4)
+        assert w1_after.get("bridge_checked_at") != checked_before, w1_after
+        assert w1_after.get("bridge_ready") is False and w1_after.get("ready") is False, w1_after
+        print("V061_BRIDGE_PROBE_FAILURE_PRESERVES_READY: YES (paused worker stayed not-ready)")
         unsigned.shutdown()
 
         # 5.11 v0.7.0：会话驻留 Worker（宿主维持长轮询 + 续租，Agent 只被执行器调用）
